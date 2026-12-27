@@ -300,6 +300,8 @@ const MERGE_STAN = {
     ciBrak: { type: 'boolean', description: 'true, gdy statusCheckRollup jest pusty: PR nie ma zadnego checka' },
     ciTylkoBot: { type: 'boolean', description: 'true, gdy jedynym checkiem PR jest check bota recenzji (CodeRabbit): na GitHubie nie ma testow' },
     stanPr: { type: 'string', description: 'stdout stan-pr.mjs 1:1 (JSON w jednej linii)' },
+    // Poza required: brak skryptu albo blad nie moze zatrzymac bramki — ryzyko jest informacja do pytania o merge, nie warunkiem.
+    ryzyko: { type: 'string', description: 'stdout ryzyko.mjs 1:1 (JSON w jednej linii); "" gdy komenda nic nie wypisala' },
   },
   required: ['mergeable', 'mergeStateStatus', 'ciZielone', 'ciDetal', 'ciBrak', 'stanPr'],
 }
@@ -430,12 +432,16 @@ const KROK_PUSH = `PUSH: \`git remote\` pusty = push false, pushDetal "brak remo
 // Push na glowna zaraz po merge'u uruchamia CI od nowa, a CI z `concurrency: cancel-in-progress` anuluje wtedy przebieg (i deploy)
 // commitu merge'a: dashboard PR #104 (commit compoundu) i PR #107 (commit CLAUDE.md), 02.11. Raport podawal „deploy ruszyl”
 // bez sprawdzenia. Etapy po merge'u czekaja wiec na CI czubka glownej i oddaja jego wynik do raportu (POLE_CI_GLOWNEJ).
+// Komenda, ktora czeka dluzej niz 2 minuty, potrzebuje parametru timeout w wywolaniu narzedzia Bash: domyslny limit to 120 s, a po nim
+// Claude Code przenosi komende w tlo i agent wraca bez jej wyniku. `timeout 570` w samej komendzie tego limitu nie podnosi.
+const LIMIT_BASH = 'Kazde takie wywolanie Bash z parametrem timeout 600000 (domyslny limit 120 s przeniesie komende w tlo, bez wyniku).'
+
 const KROK_CI_GLOWNEJ = `CI GLOWNEJ (przed pushem, takze bez commita do wypchniecia): \`git remote\` pusty = ciGlownej "brak-remote".
    glowna = \`gh repo view --json defaultBranchRef -q .defaultBranchRef.name\`; \`git branch --show-current\` inna = ciGlownej "nie-dotyczy".
    Inaczej \`git fetch origin\`, SHA = \`git rev-parse origin/<glowna>\`, przebiegi = \`gh run list --branch <glowna> --commit <SHA>
    --json databaseId,status,conclusion\`. Pusta lista = \`sleep 30\` i ponownie, najwyzej 4 razy; dalej pusta = "brak-ci". Przebieg ze
-   statusem innym niz completed = \`timeout 540 gh run watch <databaseId> --interval 30 > /dev/null\`, najwyzej 4 razy; dalej w toku =
-   "w-toku". Wszystkie zakonczone = ciGlownej z conclusion; kilka przebiegow — failure albo cancelled wygrywa nad success.`
+   statusem innym niz completed = \`timeout 540 gh run watch <databaseId> --interval 30 > /dev/null\`, najwyzej 4 razy.
+   ${LIMIT_BASH} Dalej w toku = "w-toku". Wszystkie zakonczone = ciGlownej z conclusion; kilka przebiegow — failure albo cancelled wygrywa nad success.`
 
 /** @param {string} nazwaEtapu @param {string | undefined} ci */
 function logCiGlownej(nazwaEtapu, ci) {
@@ -544,6 +550,16 @@ function odczytStanuPr(stdout) {
   try {
     const stan = JSON.parse(String(stdout || '').trim().split('\n').pop() || 'null')
     return stan && Number.isInteger(stan.pr) && Array.isArray(stan.watki) ? stan : null
+  } catch {
+    return null
+  }
+}
+
+/** @param {unknown} stdout wynik ryzyko.mjs @returns {{ obszary: any[], cofniecie: string[] } | null} null = nie policzono */
+function odczytRyzyka(stdout) {
+  try {
+    const r = JSON.parse(String(stdout || '').trim().split('\n').pop() || 'null')
+    return r && r.ok && Array.isArray(r.obszary) && Array.isArray(r.cofniecie) ? { obszary: r.obszary, cofniecie: r.cofniecie } : null
   } catch {
     return null
   }
@@ -1148,6 +1164,8 @@ STAN PULL REQUESTA:
        wpisz w tej sekcji jedna linie "Brak — wszystkie findingi review zamkniete."
      - sekcja \`## Commity bez sprawdzenia\` z pola niesprawdzone, po linii na element (\`- <element>\`); pusta lista =
        jedna linia "Brak — kazdy commit z kodem ma linie Sprawdzono z wynikiem."
+     - na koniec sekcja \`## Ryzyko i cofnięcie\` ze skryptu, dopisana komenda, bez Twoich zmian w tresci:
+       \`node .claude/scripts/pr/ryzyko.mjs --baza origin/<glowna> --opis >> /tmp/dev-pr-body-${zadanie}.md\`
      - ZADNYCH wartosci sekretow, tokenow ani hasel, takze gdy cytujesz known-issues.
   b) \`gh pr create --title "<tytul zadania>" --body-file /tmp/dev-pr-body-${zadanie}.md\`.
      NIGDY przez stdin — patrz blok gh nizej.
@@ -1258,7 +1276,14 @@ Czytasz i klasyfikujesz. NIE naprawiasz kodu, NIE odpowiadasz w watkach, NIE com
 | \`napraw\` | realny defekt: bezpieczenstwo, poprawnosc, utrata danych, zlamany kontrakt — ALBO drobiazg tanszy do naprawy niz do dyskusji |
 | \`napraw-szerzej\` | uwaga trafna i dotyczaca REGULY, ktora obowiazuje cala klase plikow (seedy, migracje, trasy API), nie jedno miejsce; naprawa ma objac regule na wszystkich plikach klasy. W uzasadnieniu podaj glob plikow klasy (np. e2e/seeds/*-seed.sql) i regule jednym zdaniem; blizniacze miejsca znalezione grepem wymien |
 | \`odrzuc\` | bot nie zna decyzji projektowej. **Wymaga nazwy dokumentu** (CLAUDE.md, docs/plans/<plik>, docs/CONCEPTS.md, docs/decisions/<plik>) i uzasadnienia poza nia (min. 20 znakow). Sam fragment kodu w backtickach nie jest zrodlem decyzji — wtedy \`do-operatora\` |
-| \`do-operatora\` | wymaga decyzji produktowej albo ryzyka nie da sie ograniczyc w tej turze |
+| \`do-operatora\` | wymaga decyzji produktowej, naprawa wlacza platna funkcje dostawcy albo ryzyka nie da sie ograniczyc w tej turze |
+
+Platna funkcja dostawcy = funkcja zewnetrznej uslugi niedostepna w planie darmowym, platna od uzycia albo wymagajaca wyzszego planu
+(np. transformacje obrazow Supabase), ktorej nie ma ani w planie zadania, ani w kodzie sprzed zadania; uzycie dodane w tym zadaniu nie jest
+zgoda operatora. Zwykle uzycie uslugi, ktora projekt juz ma (tabela, plik w Storage, Edge Function, kolejny mail), nia nie jest.
+Nie wiesz, czy funkcja jest platna: traktujesz ja jak platna.
+Co podnosi rachunek i rozwiazanie bez oplaty wpisujesz w \`wplywNaProjekt\`. Defekt, ktory da sie naprawic bez oplaty, zostaje \`napraw\`,
+a te naprawe opisujesz w uzasadnieniu, takze gdy bot proponuje platna.
 
    Przeczytaj ostatni komentarz bota w watku: gdy po naszej odpowiedzi podtrzymuje zarzut, nie klasyfikuj watku jako \`odrzuc\`.
    \`naszaOdpowiedz\` = true, gdy w watku po pierwszym komentarzu bota jest komentarz autora innego niz bot.
@@ -1389,8 +1414,16 @@ poprawka lamiaca ktorakolwiek z nich wraca jako kolejny komentarz bota albo jako
    c) kazdy plik z (b) sprawdzony wg (a) i poprawiony tam, gdzie lamie regule;
    d) odpowiedz w watku wymienia sprawdzone pliki (glob, liczba i lista poprawionych) — bot widzi, ze regula objeta w calosci.
    ZAKAZ TEST-WEAKENINGU (twardy): nie osłabiaj asercji zachowania, zeby przeszly — napraw implementacje. Testy mozesz DODAWAC.
-   Gdy uwaga bota dotyczy brakujacego przypadku brzegowego, dopisz test, ktory ten przypadek pokrywa. Wyjatki, oba nazwane w commicie:
-   atrapa odtwarzajaca sekwencje wywolan, gdy watek wymaga zmiany tej sekwencji; test, ktory opisuje zachowanie zmieniane przez watek.
+   Gdy uwaga bota dotyczy brakujacego przypadku brzegowego, najpierw znajdz istniejacy test tego zachowania (grep nazwy funkcji,
+   trasy albo komponentu w plikach testow repo) i rozszerz go o ten przypadek; nowy plik testu zakladasz tylko dla modulu bez pliku
+   testow. Wyjatki, wszystkie nazwane w commicie: atrapa odtwarzajaca sekwencje wywolan, gdy watek wymaga zmiany tej sekwencji;
+   test, ktory opisuje zachowanie zmieniane przez watek; zielony test, ktory reguly kodu (sekcja Testowanie) pozwalaja
+   usunac, gdy watek dotyczy tego testu; przy powtorce commit podaje plik i nazwe testu, ktory zostaje.
+   Platnej funkcji dostawcy nie wlaczasz, takze gdy proponuje ja bot: naprawiasz bez oplaty albo wpisujesz watek do nieruszone[].
+   Platna funkcja dostawcy = funkcja zewnetrznej uslugi niedostepna w planie darmowym, platna od uzycia albo wymagajaca wyzszego planu
+   (np. transformacje obrazow Supabase), ktorej nie ma ani w planie zadania, ani w kodzie sprzed zadania; uzycie dodane w tym zadaniu nie jest
+   zgoda operatora. Zwykle uzycie uslugi, ktora projekt juz ma (tabela, plik w Storage, Edge Function, kolejny mail), nia nie jest.
+   Nie wiesz, czy funkcja jest platna: traktujesz ja jak platna.
 2. WALIDACJA przed commitem: typecheck, testy, build. Wynik zapisz w \`walidacjaDetal\` (ktore komendy,
    z jakim skutkiem). Walidacja FAIL => NIE commituj i NIE pushuj, zwroc walidacja="FAIL" z detalem.
 3. COMMIT jawnym pathspec zmienionych plikow (ZAKAZ \`git add -A\` i \`git add .\`), komunikat
@@ -1450,6 +1483,7 @@ nie zmieniaj kodu i nie odpowiadaj w watkach — masz TYLKO odczytac fakty.
 1. Stan PR i CI wg bloku stanu nizej. ciBrak = true, gdy \`statusCheckRollup\` jest pusty (PR nie ma zadnego checka), inaczej false.
    ciTylkoBot = true, gdy jedynym checkiem PR jest check bota recenzji (CodeRabbit), inaczej false.
 2. stanPr = stdout 1:1 komendy \`${KOMENDA_STANU}\`. Watkow nie liczysz i nie oceniasz: robi to orkiestrator.
+3. ryzyko = stdout 1:1: \`node .claude/scripts/pr/ryzyko.mjs --baza origin/<glowna>\` (glowna = galaz bazowa PR).
 
 Zwroc obiekt zgodny ze schematem.${BLOK_STANU_PR}${BLOK_GH}`,
     { schema: MERGE_STAN, agentType: 'klasa-orkiestracyjny', effort: 'medium', label: `pr:merge-stan:${zadanie}` }
@@ -1479,13 +1513,16 @@ Zwroc obiekt zgodny ze schematem.${BLOK_STANU_PR}${BLOK_GH}`,
   const warunki = warunkiMerge(faktyBramki).map(({ nazwa, ok, jest }) => ({ nazwa, ok, jest }))
   const rek = rekomendacja(faktyBramki, tury)
   log(`/dev-pr: rekomendacja ${rek}`)
+  // Zielona bramka mowi, ze kod przeszedl sprawdzenie. Ryzyko mowi, co boli, gdy mimo to jest zly — operator widzi je w pytaniu o merge.
+  const ryzyko = odczytRyzyka(stan.ryzyko)
+  log(`/dev-pr: ryzyko — ${ryzyko ? ryzyko.obszary.map((o) => o.obszar).join(', ') || 'bez wrazliwych obszarow' : 'NIE POLICZONO'}`)
   if (rek !== 'MERGUJ') {
     const niespelnione = warunki.filter((w) => !w.ok)
-    return { status: 'GOTOWY-DO-DECYZJI', etap: 'merge', rekomendacja: rek, stan: faktyBramki, niespelnione, warunki, informacje, krotkieReview }
+    return { status: 'GOTOWY-DO-DECYZJI', etap: 'merge', rekomendacja: rek, stan: faktyBramki, niespelnione, warunki, informacje, krotkieReview, ryzyko }
   }
   if (!auto) {
     log("/dev-pr: wszystkie warunki merge'a spelnione — merge zostaje decyzja operatora (tryb interaktywny albo --bez-merge)")
-    return { status: 'GOTOWY-DO-MERGE', etap: 'merge', rekomendacja: rek, stan: faktyBramki, warunki, informacje }
+    return { status: 'GOTOWY-DO-MERGE', etap: 'merge', rekomendacja: rek, stan: faktyBramki, warunki, informacje, ryzyko }
   }
   const merge = await agent(
     `Decyzje o merge'u pull requesta zadania "${zadanie}" podjal operator, a warunki bramki zweryfikowal kod orkiestratora
@@ -1497,7 +1534,7 @@ ani \`--admin\`: zwroc zmergowany=false z trescia bledu. Zwroc obiekt zgodny ze 
   )
   if (!merge) return { status: 'BLAD', etap: 'merge', stan, powod: 'Merge zwrocil null — sprawdz stan PR recznie przed ponowieniem.' }
   log(`/dev-pr: merge ${merge.zmergowany ? 'wykonany' : 'NIE wykonany'} — ${merge.detal}`)
-  return { status: merge.zmergowany ? 'ZMERGOWANY' : 'MERGE-NIEUDANY', etap: 'merge', rekomendacja: rek, stan: faktyBramki, merge, warunki, informacje }
+  return { status: merge.zmergowany ? 'ZMERGOWANY' : 'MERGE-NIEUDANY', etap: 'merge', rekomendacja: rek, stan: faktyBramki, merge, warunki, informacje, ryzyko }
 }
 if (etap === 'merge') return etapMerge(auto)
 
@@ -1535,6 +1572,7 @@ async function czekajNaRecenzje(limitMin) {
     `Czekasz na recenzje bota dla czubka pull requesta biezacej galezi (zadanie "${zadanie}"). Niczego nie zmieniasz i nie piszesz na PR.
 Komenda, w korzeniu repo, na pierwszym planie (nie w tle):
 \`timeout 570 node .claude/scripts/pr/czekaj-na-bota.mjs --sha "$(git rev-parse HEAD)" --limit-min ${OKNO_CZEKANIA_MIN}\`
+${LIMIT_BASH}
 Komenda milczy do konca, nawet ${OKNO_CZEKANIA_MIN} minut, i wypisuje jedna linie JSON z polem stan. To nie zwis: nie przerywaj jej i nie
 uruchamiaj drugiej obok. stan "limit" = uruchom te sama komende jeszcze raz, lacznie najwyzej ${okna} razy. Kazdy inny stan konczy
 czekanie od razu. Komenda bez linii JSON (kod 124 = limit czasu powloki) = wynik "" i koniec.
@@ -1552,6 +1590,7 @@ async function odczekaj(minuty) {
   const kroki = sekundy > 300 ? [300, sekundy - 300] : [sekundy]
   await agent(
     `Odczekaj ${sekundy} s: uruchom po kolei, na pierwszym planie, ${kroki.map((k) => `\`sleep ${k}\``).join(', potem ')}. Komendy milcza do konca, to nie zwis.
+${LIMIT_BASH}
 Niczego innego nie uruchamiaj. sekundy = suma wykonanych. Zwroc obiekt zgodny ze schematem.`,
     { schema: ODCZEKANIE, agentType: 'klasa-mechaniczny-pomiar', label: `pr:odczekaj:${zadanie}` }
   )

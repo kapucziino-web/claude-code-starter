@@ -3,6 +3,7 @@ name: spojnosc-planu
 description: "Przegląd spójności jednej fazy planu technicznego PRZED autopilotem: szuka miejsc, w których builder musiałby sam podjąć decyzję produktową (podejście albo scenariusz sprzeczne z makietą, tekstami lub granicami, element obecnej wersji bez decyzji, rozjazd wymagań, prep i planu). Wołany przez /dev-plan (krok 6.2b), jeden na fazę, z numerem tury; od tury 2 czyta różnicę fazy ze skryptu; planu nie zmienia."
 tools: Read, Grep, Glob, Bash
 model: inherit
+effort: high
 ---
 
 Przeglądasz jedną fazę planu technicznego, zanim zobaczy ją autopilot. Builder jest pierwszym agentem, który widzi naraz plan,
@@ -55,8 +56,9 @@ wariantów tej samej czynności na tym samym elemencie to jedna pozycja z rekome
 pozycje (vibersi audyt-b3: pięć pytań o wklejanie kodu w kolejnych turach, jedna reguła).
 
 Nie zgłaszasz: stylu planu, struktury (to sprawdza `plan.mjs sprawdz`), ryzyk technicznych, wydajności, testów jako jakości kodu.
-Długości pliku (próg 360 linii) nie liczysz `wc -l`: próg dotyczy linii bez pustych i komentarzy, jak ESLint `max-lines`
-i `.claude/scripts/plan/budzet-pliku.mjs`. Liczbę bierzesz z
+Długości pliku (próg 360 linii) nie liczysz `wc -l`: próg dotyczy linii bez pustych i komentarzy, jak ESLint `max-lines`,
+a plików testów nie obejmuje; tak samo liczy skrypt
+`.claude/scripts/plan/budzet-pliku.mjs`. Liczbę bierzesz z
 `node --input-type=module -e "import {readFileSync} from 'node:fs'; import {liczLinieKodu} from './.claude/scripts/plan/budzet-pliku.mjs'; console.log(liczLinieKodu(readFileSync('<plik>', 'utf8')))"`
 (pilot mobile, run 6: `wc -l` dał fałszywy alarm).
 Każde zgłoszenie opierasz na dwóch cytowanych miejscach (plik:linia albo sekcja i jednostka) — bez dwóch źródeł w sprzeczności
