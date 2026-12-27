@@ -103,6 +103,38 @@ sprawdz_gh() {
   fi
 }
 
+# Minimalna wersja Claude Code (audyt pod Opus 5.6): 2.1.353 potrafi zgłosić sukces agenta uciętego przez filtr treści,
+# a przed 2.1.286 workflow przerywał agenta po krótkiej ciszy. Starsza wersja to UWAGA: run rusza, tylko mniej pewnie.
+MIN_CLAUDE="2.1.354"
+
+# numer_wersji <a.b.c> — liczba do porównania wersji.
+numer_wersji() {
+  local a b c
+  IFS=. read -r a b c <<< "$1"
+  echo $((10#$a * 100000000 + 10#$b * 10000 + 10#$c))
+}
+
+# AI_AGENT podaje wersję działającej sesji (claude-code_2-1-354_agent); aplikacja desktopowa i sesja otwarta przed aktualizacją
+# mają inną niż `claude` z PATH. Bez tej zmiennej (terminal operatora) liczy się `claude --version`.
+sprawdz_claude() {
+  local wzor_sesji='^claude-code_([0-9]+)-([0-9]+)-([0-9]+)' wzor='([0-9]+\.[0-9]+\.[0-9]+)' obecna zrodlo
+  if [[ "${AI_AGENT:-}" =~ $wzor_sesji ]]; then
+    obecna="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+    zrodlo="ta sesja"
+  elif [[ "$(command -v claude >/dev/null 2>&1 && wersja claude --version)" =~ $wzor ]]; then
+    obecna="${BASH_REMATCH[1]}"
+    zrodlo="claude z PATH"
+  else
+    wiersz "Claude Code" UWAGA "nie odczytano wersji (minimum $MIN_CLAUDE)" "sprawdź: claude --version"
+    return
+  fi
+  if [[ "$(numer_wersji "$obecna")" -ge "$(numer_wersji "$MIN_CLAUDE")" ]]; then
+    wiersz "Claude Code" OK "$obecna ($zrodlo)" "—"
+  else
+    wiersz "Claude Code" UWAGA "$obecna ($zrodlo), minimum $MIN_CLAUDE" "claude update (aplikacja desktopowa: zaktualizuj aplikację), potem nowa sesja"
+  fi
+}
+
 nie_dotyczy() {
   wiersz "$1" "nie dotyczy" "$2" "—"
 }
@@ -189,6 +221,20 @@ sprawdz_bramki() {
   fi
   IFS=$'\t' read -r element stan szczegol instalacja <<< "$wynik"
   wiersz "$element" "$stan" "$szczegol" "$instalacja"
+}
+
+# Brakujące kontrole jakości (paczka 4): martwy kod, rozmiar strony, testy i czas CI, ochrona main. Bramka bez narzędzia nie
+# blokuje fazy, więc bez tych wierszy nikt nie wie, że kontroli nie ma. Wiersze TSV z brakujace-kontrole.mjs; brak = UWAGA.
+sprawdz_kontrole() {
+  local wynik element stan szczegol instalacja
+  command -v node >/dev/null 2>&1 || return 0
+  if ! wynik="$(node "$KATALOG_DOCTORA/brakujace-kontrole.mjs" "$PROJEKT" 2>&1)"; then
+    wiersz "kontrole jakości" UWAGA "nie odczytano: $(printf '%s\n' "$wynik" | grep -m1 -i error)" "node .claude/scripts/doctor/brakujace-kontrole.mjs ."
+    return
+  fi
+  while IFS=$'\t' read -r element stan szczegol instalacja; do
+    [[ -n "$element" ]] && wiersz "$element" "$stan" "$szczegol" "$instalacja"
+  done <<< "$wynik"
 }
 
 # Runner testów projektu (P22 A1): vitest/jest nie może zbierać testów maszynerii z .claude/** — bez configu z wykluczeniem
@@ -350,6 +396,7 @@ echo "DOCTOR: $PROJEKT"
 echo
 echo "| Element | Stan | Wersja / szczegół | Instalacja |"
 echo "|---|---|---|---|"
+sprawdz_claude
 narzedzie git BRAK "$(instalacja git)"
 sprawdz_gh
 narzedzie node BRAK "$(instalacja node)"
@@ -373,6 +420,7 @@ fi
 if ma_dockerfile; then narzedzie docker UWAGA "$(instalacja docker)"; else nie_dotyczy docker "brak Dockerfile"; fi
 sprawdz_ustawienia
 sprawdz_bramki
+sprawdz_kontrole
 sprawdz_runner
 sprawdz_zapis_hookow
 sprawdz_advisors

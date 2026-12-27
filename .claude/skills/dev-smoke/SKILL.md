@@ -39,11 +39,17 @@ czasu raport telemetrii liczy, ile razy i na jak długo sesja czekała na człow
    Stan punktów wizualnych, także odhaczonych, czytasz według slotu `references/stack.md`, sekcja „Punkty wizualne”.
 5. Powiedz operatorowi w dwóch zdaniach: ile decyzji, ile pozycji listy, ile z nich wymaga człowieka.
 
+**Commit z kodem.** Każdy commit tej sesji ze zmianą kodu (decyzja, usterka, grupa punktów wizualnych, zgłoszenie z makiety,
+aktualizacja biblioteki) ma pod tematem osobny akapit, drugie `-m`: `Sprawdzono: <komendy uruchomione na kodzie tego commita i ich
+wynik>`, np. `Sprawdzono: typecheck OK, testy ceny.test.ts 12/12`. Przed commitem uruchamiasz typecheck i testy zmienionych plików,
+a wpisujesz tylko to, co naprawdę uruchomiłeś. Nic nie uruchomiłeś → `Sprawdzono: nie (<powód>)`. Commity bez tej linii `/dev-pr`
+wypisuje operatorowi jako niesprawdzone. To inna linia niż `Sprawdzone: <sha>` w commicie-znaczniku z sekcji 2.
+
 ## 1. Decyzje przed PR
 
 Pozycje sekcji „Decyzje przed PR” pokazujesz po jednej, narzędziem `AskUserQuestion`. Przed pytaniem przeczytaj kod pod
 `plik:linia` i napisz prostym językiem: o co chodzi, co użytkownik aplikacji widzi dziś, co zobaczy po każdej opcji, Twoja
-rekomendacja i dlaczego. Pytanie ma trzy wyjścia (pierwsze to rekomendacja z dopiskiem „(Recommended)”):
+rekomendacja i dlaczego. Przy opcji, która włącza płatną funkcję dostawcy, podajesz też, co podnosi rachunek, i opcję bez opłaty. Pytanie ma trzy wyjścia (pierwsze to rekomendacja z dopiskiem „(Recommended)”):
 
 - **Popraw** — zmiana kodu od razu, z testem, który bez zmiany pada. Jeden commit na decyzję, jawnymi ścieżkami:
   `fix(<zadanie>): decyzja D<n> — <co zmienione>`. Przy zmianie widocznej na ekranie sprawdź ją narzędziem sesji.
@@ -56,6 +62,12 @@ rekomendacja i dlaczego. Pytanie ma trzy wyjścia (pierwsze to rekomendacja z do
   `- [ ] [etap: <etykieta>] <zadanie> D<n>: <pytanie> — \`<plik:linia>\` (smoke <YYYY-MM-DD>)`. Etykieta to etap, do którego
   operator odkłada sprawę; nie podał go → „następny etap”. Pozycję odhacza (`[x]` z numerem commitu) sesja, która sprawę
   później wykona; plik czytają `/dev-prep` i bramka gotowości planu.
+
+**Próg powrotu.** Gdy powodem „Zostaw jak jest” albo „Odłóż” jest dzisiejsza mała liczba danych („planów jest 80, więc lista
+działa szybko”), sprawa wraca przy liczbie, nie przy etapie. Dopisujesz ją do `docs/operator/odlozone.md` wzorem z „Odłóż”, z etykietą
+`próg <liczba> <czego>` (np. `[etap: próg 1500 planów]`), a przed `(smoke …)` podajesz, gdzie tę liczbę sprawdzić:
+`; liczba: <ekran, panel albo polecenie bez sekretów>`. Przy „Zostaw jak jest” robisz to oprócz linii w pliku decyzji. Próg podajesz
+w pytaniu: z pomiaru albo z opisu uwagi, a gdy żadnego nie ma, jako własny szacunek z kodu, nazwany szacunkiem. Operator może podać inny.
 
 **Opcje z pozycji.** Pozycja smoke'u ma 2–3 opcje ze skutkiem dla użytkownika (pisze je archiwizacja; jedna to zawsze „zostaw
 jak jest”). Każdy wariant zmiany pokazujesz jako osobną odpowiedź „Popraw: <wariant>”, do tego „Zostaw jak jest” i „Odłóż”.
@@ -73,6 +85,9 @@ albo usterka, którą zgłosił, a żaden recenzent jej nie rozliczył. Sprawdze
 tylko o to, co zostało. Gdy nic nie zostało, nie pytasz: w obu śladach niżej wpisujesz `sprawdzone: <co widać>`. Pozycję z dopiskiem
 „(po deployu)” zostawiasz otwartą do trybu po wdrożeniu; tam też zapisujesz oba ślady, bo wiersz bez `ROZSTRZYGNIĘTA` wraca
 w `/dev-prep` następnego etapu.
+
+**Porządki** (wiersz ze znacznikiem `[DECYZJA · faza N · porządki]`): plan wymaga kodu, którego nic nie używa, albo automat nie
+sprawdził lub nie umiał cofnąć commita z porządków. Zanim zapytasz, sprawdź w kodzie i w planie, czego użytkownik przez to nie dostaje, i podaj to w pytaniu.
 
 Po każdej decyzji zapisz ślad w dwóch miejscach:
 - plik smoke'u: linia `- [ ] D<n> …` → `- [x] D<n> … → <poprawione w <sha 12 znaków> | zostaw jak jest | odłożone | sprawdzone: <co widać>>`;
@@ -120,7 +135,7 @@ Pozostałe pozycje smoke'u przechodzisz po kolei, sam, narzędziem sesji z `refe
 2. Zgodne → odhacz w pliku `[x]` i dopisz krótko, co widać (`→ OK: <jedno zdanie>`).
 3. Niezgodne → usterka: odtwórz ją, napraw z testem, który bez poprawki pada, commit jawnymi ścieżkami
    `fix(<zadanie>): <co naprawione> (smoke)`, sprawdź pozycję jeszcze raz i odhacz z dopiskiem `→ poprawione w <sha>`.
-   Usterki, której nie umiesz naprawić bez decyzji o zakresie, nie zgadujesz: zapytaj operatora z trzema wyjściami jak w sekcji 1.
+   Usterki, której nie umiesz naprawić bez decyzji o zakresie albo bez włączenia płatnej funkcji dostawcy, nie zgadujesz: zapytaj operatora z trzema wyjściami jak w sekcji 1.
    Usterkę odłożoną przez operatora zapisujesz w `docs/operator/odlozone.md` jak decyzję, z numerem `U<n>` (kolejna usterka
    tej sesji) zamiast `D<n>`: `- [ ] [etap: <etykieta>] <zadanie> U<n>: <opis usterki> — \`<plik:linia>\` (smoke <YYYY-MM-DD>)`.
 4. Pozycja z wyjątku dla człowieka → zatrzymaj się i prowadź operatora krok po kroku: co otworzyć, gdzie kliknąć, czego się
@@ -157,6 +172,19 @@ Te pozycje zawsze robi operator, a Ty prowadzisz:
 Sekretów nie czytasz: wartości z `.env*` nie wczytujesz do kontekstu, w pliku smoke'u zostają nazwy zmiennych.
 
 ## 5. Koniec
+
+**Pełne sprawdzenie, raz na koniec sesji.** Gdy `node .claude/scripts/pr/po-archiwum.mjs --zadanie <zadanie>` podaje niepuste
+`plikiKodu` albo `sprawdzone` (po archiwizacji zmienił się kod), przed punktem 1 uruchom na czubku gałęzi typecheck, wszystkie testy
+i build. Komendy bierzesz ze `scripts` w `package.json` (testy backendu w innym języku z `CLAUDE.md`), a runner, krok
+build i zimny start z `.claude/stack/walidacja.md`. Wcześniejsze commity sprawdzały tylko swoje pliki, a CI projektu może nie mieć testów.
+
+- Przeszło → wynik wpisujesz w commicie z punktu 1 jako drugie `-m`: `Sprawdzono: typecheck OK, testy <N>/<N>, build OK`.
+- Porażka → napraw przyczynę z testem, osobny commit `fix(<zadanie>): <co naprawione> (smoke)`, i uruchom ponownie to, co padło,
+  a po ostatniej naprawie jeszcze raz całość. Testu nie osłabiasz ani nie wyłączasz.
+- Porażka, której nie naprawisz bez decyzji o zakresie, albo komenda, której nie da się uruchomić → powiedz operatorowi, co padło
+  i czy blokuje PR. W commicie z punktu 1 wpisz prawdziwy wynik, np. `Sprawdzono: typecheck OK, testy 211/212 (pada <test>), build OK`.
+
+Wynik podajesz operatorowi jednym zdaniem w podsumowaniu (punkt 2). W trybie po wdrożeniu ten krok pomijasz.
 
 1. Zacommituj plik smoke'u i dokumenty zmienione w sesji jawnymi ścieżkami, bez `git add -A` (`/dev-pr` wymaga czystego
    drzewa): `docs(<zadanie>): smoke operatora` (tryb po wdrożeniu: `docs(<zadanie>): smoke po wdrożeniu` na gałęzi głównej,
