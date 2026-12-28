@@ -1,11 +1,11 @@
-// Bramka Stryker diff-scoped: mutacje tylko na liniach fazy w plikach produkcyjnych, ktorych test (x.test.ts obok x.ts) faza
-// dotknela. Wynik = lista przezytych mutantow (Survived, NoCoverage) jako wejscie dla buildera i test-coverage; score nie jest
+// Bramka Stryker diff-scoped: mutacje tylko na liniach fazy w plikach produkcyjnych, ktorych test (x.test.ts obok x.ts
+// albo w osobnym katalogu testow) faza dotknela. Wynik = lista przezytych mutantow (Survived, NoCoverage) jako wejscie dla buildera i test-coverage; score nie jest
 // celem, wiec bramka nie daje porazki. Raport JSON czytany i usuwany (drzewo robocze zostaje czyste).
 
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, posix, resolve } from 'node:path'
 
 import { zakresy } from './diff.mjs'
 import { bladNarzedzia, uruchom } from './uruchom.mjs'
@@ -13,12 +13,23 @@ import { bladNarzedzia, uruchom } from './uruchom.mjs'
 const SUFIT_SEKUND = 900
 // Tryb buildera (--stryker-pliki): jedna jednostka, wiec krotszy sufit; builder nie czeka na wynik dluzej niz na wlasne testy.
 export const SUFIT_SEKUND_JEDNOSTKI = 420
+// Pierwszy bieg testow Strykera ma domyslnie 5 minut i w Vibersi (27.12, 5 tys. testow) 3 z 6 faz padly na tym limicie. Limit podaje bramka, bo
+// konfiguracji istniejacego projektu synchronizacja nie zmienia. Wlasna wartosc w stryker.config.json wygrywa, a konfiguracji w JS nie czytamy, wiec jej nie ruszamy.
+const MINUTY_PIERWSZEGO_BIEGU = 10
+// W trybie buildera 10 minut to wiecej niz caly sufit: Stryker ma skonczyc sam, z komunikatem i sprzatnietym katalogiem, zamiast zostac zabity.
+const MINUTY_PIERWSZEGO_BIEGU_JEDNOSTKI = 5
+export const KATALOG_ROBOCZY = '.stryker-tmp'
 // Buildery jednej fali pracuja w jednym katalogu, a Stryker ma wspolny raport i na koniec sprzata caly .stryker-tmp,
 // wiec dwa przebiegi naraz niszcza sobie piaskownice. Blokada ustawia je w kolejce.
 const CZEKANIE_NA_BLOKADE_SEKUND = 600
 const BLOKADA_PORZUCONA_SEKUND = 1200
 const KROK_CZEKANIA_MS = 1000
 const PARA_TESTU = /^(.+)\.(?:test|spec)\.([cm]?[jt]sx?)$/
+// Exam Platform trzyma testy w tests/unit/…, wiec sama regula „test obok kodu” dawalaby tam zawsze `pominieta`.
+const KATALOG_TESTOW = /^(?:tests?|__tests__|specs?)$/
+const RODZAJ_TESTOW = /^(?:unit|integration)$/
+// Te testy ida przez cala aplikacje i maja wlasna komende: Stryker ich nie uruchamia, wiec nazwa pliku nie wskazuje kodu.
+const POZA_STRYKEREM = /^(?:e2e|akceptacja)$/
 const RAPORT_DOMYSLNY = 'reports/mutation/mutation.json'
 const STATUSY_PRZEZYTE = new Set(['Survived', 'NoCoverage'])
 // Runner Strykera nie wykonal zadnego testu: testy fazy biegna innym runnerem (vibersi faza 1: `node --test` dla .mjs, Stryker
@@ -41,14 +52,41 @@ function kodTestu(test) {
   return m[2] === 'tsx' ? [`${m[1]}.tsx`, `${m[1]}.ts`] : [`${m[1]}.${m[2]}`]
 }
 
+/** @param {string[]} a @param {string[]} b @returns {number} ile poczatkowych elementow jest wspolnych */
+function wspolnyPoczatek(a, b) {
+  const i = a.findIndex((x, n) => x !== b[n])
+  return i === -1 ? a.length : i
+}
+
+/**
+ * Kod testu z listy zmienionych plikow: plik obok, a dla testu z osobnego katalogu (`tests/unit/lib/x.test.ts`) plik o tej samej nazwie
+ * z najbardziej podobna sciezka (`src/lib/x.ts`). Przy remisie wszystkie: przebieg na jednym pliku za duzo tylko dluzej trwa.
+ * @param {string} test
+ * @param {string[]} pliki
+ * @returns {string[]}
+ */
+export function paryTestu(test, pliki) {
+  const obok = kodTestu(test)
+  const sasiad = obok.filter((kod) => pliki.includes(kod))
+  const katalogi = posix.dirname(test).split('/')
+  if (sasiad.length || !katalogi.some((k) => KATALOG_TESTOW.test(k)) || katalogi.some((k) => POZA_STRYKEREM.test(k))) return sasiad
+  const nazwy = obok.map((kod) => posix.basename(kod))
+  const sciezka = katalogi.filter((k) => !KATALOG_TESTOW.test(k) && !RODZAJ_TESTOW.test(k))
+  const kandydaci = pliki.filter((p) => nazwy.includes(posix.basename(p)) && (!sciezka.length || posix.dirname(p).split('/').some((k) => sciezka.includes(k)))).map((kod) => {
+    const k = posix.dirname(kod).split('/')
+    return { kod, podobienstwo: wspolnyPoczatek(sciezka, k) + wspolnyPoczatek(sciezka.toReversed(), k.toReversed()) }
+  })
+  const najlepsze = Math.max(...kandydaci.map((k) => k.podobienstwo))
+  return kandydaci.filter((k) => k.podobienstwo === najlepsze).map((k) => k.kod)
+}
+
 /**
  * Argumenty --mutate `plik:od-do` dla plikow produkcyjnych z para testu zmieniona w fazie.
  * @param {import('./diff.mjs').ZmianyFazy} zmiany
  * @returns {string[]}
  */
 export function zakresyStrykera(zmiany) {
-  const pliki = new Set(zmiany.pliki)
-  const produkcyjne = zmiany.pliki.flatMap((p) => kodTestu(p).filter((kod) => pliki.has(kod) && zmiany.dodaneLinie[kod]?.length))
+  const produkcyjne = zmiany.pliki.flatMap((p) => paryTestu(p, zmiany.pliki).filter((kod) => zmiany.dodaneLinie[kod]?.length))
   return [...new Set(produkcyjne)].sort().flatMap((p) => zakresy(zmiany.dodaneLinie[p]).map(([od, doLinii]) => `${p}:${od}-${doLinii}`))
 }
 
@@ -62,8 +100,8 @@ export function zmianyPlikow(zmiany, pliki) {
   const wybrane = new Set(pliki.map((p) => p.trim().replace(/^\.\//, '')).filter(Boolean))
   const nalezy = (/** @type {string} */ p) => {
     if (wybrane.has(p)) return true
-    if (PARA_TESTU.test(p)) return kodTestu(p).some((kod) => wybrane.has(kod))
-    return [...wybrane].some((w) => kodTestu(w).includes(p))
+    if (PARA_TESTU.test(p)) return paryTestu(p, zmiany.pliki).some((kod) => wybrane.has(kod))
+    return [...wybrane].some((w) => paryTestu(w, zmiany.pliki).includes(p))
   }
   const zostaja = zmiany.pliki.filter(nalezy)
   return { ...zmiany, pliki: zostaja, dodaneLinie: Object.fromEntries(Object.entries(zmiany.dodaneLinie).filter(([p]) => zostaja.includes(p))) }
@@ -117,26 +155,50 @@ function wiekSekund(sciezka) {
   }
 }
 
-/** @param {string} projekt @param {string | null} konfiguracja @returns {string} sciezka raportu JSON wzgledem projektu */
-function sciezkaRaportu(projekt, konfiguracja) {
-  if (!konfiguracja?.endsWith('.json')) return RAPORT_DOMYSLNY
-  const dane = JSON.parse(readFileSync(join(projekt, konfiguracja), 'utf8'))
-  return dane?.jsonReporter?.fileName ?? RAPORT_DOMYSLNY
+/**
+ * @param {string} projekt @param {string | null} konfiguracja
+ * @returns {{ jsonReporter?: { fileName?: string }, dryRunTimeoutMinutes?: number } | null} null = konfiguracja w JS, ktorej nie czytamy
+ */
+function ustawieniaStrykera(projekt, konfiguracja) {
+  return konfiguracja?.endsWith('.json') ? JSON.parse(readFileSync(join(projekt, konfiguracja), 'utf8')) ?? {} : null
+}
+
+/** @param {ReturnType<typeof ustawieniaStrykera>} ustawienia @param {number | undefined} minuty narzucone przez tryb @returns {string[]} */
+function limitPierwszegoBiegu(ustawienia, minuty) {
+  const limit = minuty ?? (ustawienia && ustawienia.dryRunTimeoutMinutes === undefined ? MINUTY_PIERWSZEGO_BIEGU : null)
+  return limit === null ? [] : ['--dryRunTimeoutMinutes', String(limit)]
+}
+
+/**
+ * Zabity Stryker nie sprzata po sobie: w Vibersi zostala kopia projektu, 554 MB. Jego procesy potomne moga jeszcze chwile pisac do katalogu,
+ * a nieudane sprzatanie nie moze zabrac fazie wynikow pozostalych bramek.
+ * @param {string} projekt @param {WynikBramki} wynik @returns {WynikBramki}
+ */
+function poZabiciu(projekt, wynik) {
+  try {
+    rmSync(join(projekt, KATALOG_ROBOCZY), { recursive: true, force: true, maxRetries: 3, retryDelay: 500 })
+    return wynik
+  } catch (e) {
+    if (!(e instanceof Error && 'code' in e)) throw e
+    return { ...wynik, powod: `${wynik.powod}; katalog ${KATALOG_ROBOCZY} zostal (${e.code}), mozna go usunac` }
+  }
 }
 
 /**
  * @param {string} projekt
  * @param {{ bin: string, konfiguracja: string | null }} narzedzie
  * @param {import('./diff.mjs').ZmianyFazy} zmiany
- * @param {{ sufitSekund?: number }} [o]
+ * @param {{ sufitSekund?: number, minutyPierwszegoBiegu?: number }} [o]
  * @returns {WynikBramki}
  */
 export function bramkaStryker(projekt, narzedzie, zmiany, o = {}) {
   const mutate = zakresyStrykera(zmiany)
   if (!mutate.length) return { status: 'pominieta', sekundy: null, trafienia: [], powod: 'faza nie zmienila pary test <-> plik produkcyjny z liniami dodanymi' }
-  const raport = join(projekt, sciezkaRaportu(projekt, narzedzie.konfiguracja))
+  const ustawienia = ustawieniaStrykera(projekt, narzedzie.konfiguracja)
+  const raport = join(projekt, ustawienia?.jsonReporter?.fileName ?? RAPORT_DOMYSLNY)
   rmSync(raport, { force: true })
-  const p = uruchom(narzedzie.bin, ['run', '--mutate', mutate.join(','), '--reporters', 'json'], { cwd: projekt, sufitSekund: o.sufitSekund ?? SUFIT_SEKUND })
+  const p = uruchom(narzedzie.bin, ['run', '--mutate', mutate.join(','), '--reporters', 'json', ...limitPierwszegoBiegu(ustawienia, o.minutyPierwszegoBiegu)], { cwd: projekt, sufitSekund: o.sufitSekund ?? SUFIT_SEKUND })
+  if (p.przekroczony) return poZabiciu(projekt, bladNarzedzia(p, 'Stryker'))
   if (p.kod !== 0 && BRAK_TESTOW.test(`${p.stdout}\n${p.stderr}`)) {
     return { status: 'pominieta', sekundy: p.sekundy, trafienia: [], powod: 'runner Strykera nie wykonal testow fazy (No tests were executed) — testy fazy biegna innym runnerem niz ten z konfiguracji Strykera' }
   }
@@ -164,6 +226,6 @@ export function bramkaStryker(projekt, narzedzie, zmiany, o = {}) {
 export function strykerJednostki(projekt, narzedzie, zmiany, pliki, o = {}) {
   const zawezone = zmianyPlikow(zmiany, pliki)
   if (!zakresyStrykera(zawezone).length) return bramkaStryker(projekt, narzedzie, zawezone)
-  const wynik = zBlokada(projekt, () => bramkaStryker(projekt, narzedzie, zawezone, { sufitSekund: SUFIT_SEKUND_JEDNOSTKI }), o)
+  const wynik = zBlokada(projekt, () => bramkaStryker(projekt, narzedzie, zawezone, { sufitSekund: SUFIT_SEKUND_JEDNOSTKI, minutyPierwszegoBiegu: MINUTY_PIERWSZEGO_BIEGU_JEDNOSTKI }), o)
   return wynik ?? { status: 'pominieta', sekundy: null, trafienia: [], powod: 'inny przebieg Strykera w tym projekcie nie skonczyl sie w czasie czekania' }
 }

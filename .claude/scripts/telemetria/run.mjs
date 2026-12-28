@@ -56,10 +56,12 @@ export function statusBezHarnessu(we) {
 // Kolejnosc ma znaczenie: „P1 nierozwiazane po fixie” to P1, nie fix-FAIL; „walidacja fixa” to fix, nie walidacja koncowa;
 // „execute zwrocil partial” bywa opisany slowami o testach E2E, a to STOP buildera. `bramka-wejscia` = etap start dev-pr,
 // `start` = bramka wejscia autopilota przed faza 1 (doctor, zielony start; P4).
-const DOPISEK_STOP_RUN = ' UWAGA: poza katalogiem zadania'
+const DOPISKI_STOP_RUN = [' UWAGA: poza katalogiem zadania', ' UWAGA: srodowisko E2E dziala dalej']
 
 /** @type {Array<[RegExp, string]>} */
 const KATEGORIE_STOPU = [
+  // Pauza zaplanowana w checkliscie przygotowania, nie awaria. Pierwsza, bo tresc pozycji operatora moze zawierac kazde slowo ponizej.
+  [/^Faza \d+: nieodhaczony bloker operatora/, 'bloker-operatora'],
   [/niezacommitowane zmiany|branch mismatch|nie jest czyste/i, 'czystosc'],
   // 02.11: konflikt rebase'u czesci PR i krok CLAUDE.md lądowaly w „inne” (dashboard czesc 2, vibersi poczta).
   [/CONFLICT \(|konflikt rebase|rebase przerwal sie/i, 'konflikt-rebase'],
@@ -83,8 +85,9 @@ const KATEGORIE_STOPU = [
  */
 export function kategoriaStopu(powod) {
   if (!powod) return null
-  // stopRun dokleja do KAZDEGO powodu ostrzezenie o brudnym drzewie poza zadaniem — to skutek, nie przyczyna STOP-u.
-  const przyczyna = powod.split(DOPISEK_STOP_RUN)[0]
+  // stopRun dokleja do KAZDEGO powodu ostrzezenia o brudnym drzewie i dzialajacym srodowisku E2E — to skutki, nie przyczyna STOP-u
+  // (dashboard E6: planowana pauza przed faza 3 zapisana jako E2E-srodowisko).
+  const przyczyna = DOPISKI_STOP_RUN.reduce((p, dopisek) => p.split(dopisek)[0], powod)
   return KATEGORIE_STOPU.find(([re]) => re.test(przyczyna))?.[1] ?? 'inne'
 }
 
@@ -241,7 +244,7 @@ export function rekordOgrodu(ogrod) {
 }
 
 /**
- * Pliki testow z flake'iem infrastruktury w runie (punkt 8): lista z wyniku autopilota, bez powtorzen; null, gdy wynik pola
+ * Pliki testow, ktore w runie padly i przeszly w powtorce (punkt 8; flake infrastruktury albo test losowy): lista z wyniku autopilota, bez powtorzen; null, gdy wynik pola
  * nie ma (run sprzed punktu 8 albo inny workflow). Czyta ja .claude/scripts/telemetria/niestabilne.mjs.
  * @param {unknown} lista
  * @returns {string[] | null}

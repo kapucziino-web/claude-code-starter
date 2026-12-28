@@ -36,10 +36,13 @@
 .claude/scripts/baza/baza-testowa.mjs
 .claude/scripts/bramki/advisors.mjs
 .claude/scripts/bramki/akceptacja.mjs
+.claude/scripts/bramki/bez-sentry.mjs
 .claude/scripts/bramki/bramki.mjs
+.claude/scripts/bramki/build-lokalny.mjs
 .claude/scripts/bramki/ci.mjs
 .claude/scripts/bramki/diff.mjs
 .claude/scripts/bramki/eslint.mjs
+.claude/scripts/bramki/formatowanie.mjs
 .claude/scripts/bramki/funkcje-kodu.mjs
 .claude/scripts/bramki/knip-testy.mjs
 .claude/scripts/bramki/knip.mjs
@@ -91,6 +94,7 @@
 .claude/scripts/e2e/ksiegowanie.mjs
 .claude/scripts/e2e/mapa.mjs
 .claude/scripts/e2e/marker.mjs
+.claude/scripts/e2e/przeszkody.mjs
 .claude/scripts/e2e/scenariusze.mjs
 .claude/scripts/e2e/serwer.mjs
 .claude/scripts/e2e/srodowisko.mjs
@@ -145,6 +149,7 @@
 .claude/scripts/plan/walidacja-planu.mjs
 .claude/scripts/plan/zadanie.mjs
 .claude/scripts/porzadki/kandydaci.mjs
+.claude/scripts/porzadki/losowe.mjs
 .claude/scripts/porzadki/porzadki.mjs
 .claude/scripts/porzadki/punkt.mjs
 .claude/scripts/pr/bot.mjs
@@ -267,6 +272,7 @@
 .claude/skills/supabase-dev-guidelines/resources/realtime.md
 .claude/skills/supabase-dev-guidelines/resources/security.md
 .claude/skills/sync-template/SKILL.md
+.claude/skills/sync-template/references/dodanie-kontroli.md
 .claude/skills/sync-template/scripts/sync-template.sh
 .claude/skills/tailwind-react-guidelines/SKILL.md
 .claude/skills/tailwind-react-guidelines/resources/component-patterns.md
