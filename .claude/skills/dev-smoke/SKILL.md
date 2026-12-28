@@ -89,6 +89,14 @@ w `/dev-prep` następnego etapu.
 **Porządki** (wiersz ze znacznikiem `[DECYZJA · faza N · porządki]`): plan wymaga kodu, którego nic nie używa, albo automat nie
 sprawdził lub nie umiał cofnąć commita z porządków. Zanim zapytasz, sprawdź w kodzie i w planie, czego użytkownik przez to nie dostaje, i podaj to w pytaniu.
 
+**Losowy test** (wiersz ze znacznikiem `[DECYZJA · faza N · losowy test]`): test pada czasem, bo błąd jest w kodzie aplikacji. W pytaniu podaj, co
+zobaczy użytkownik, gdy trafi na ten zbieg zdarzeń. „Popraw” = poprawka w kodzie, a nie w teście.
+Wiersz, który zaczyna się od commita, mówi o zmianie testu, której automat nie sprawdził albo nie umiał cofnąć: obejrzyj ją (`git show <sha>`) i podaj w pytaniu,
+czy test po niej sprawdza mniej niż przedtem. „Popraw” = `git revert <sha>`, „zostaw” = zmiana testu zostaje.
+
+**Rzadka utrata danych** (wiersz z dopiskiem `[rzadka utrata danych: …]`): błąd wymaga zbiegu zdarzeń, ale gubi albo cofa coś, co użytkownik zapisał
+lub dostał. W pytaniu podaj, co traci i kiedy, na przykładzie z aplikacji. Polecaj „Popraw”; w poprawce jest test, który odtwarza ten zbieg.
+
 Po każdej decyzji zapisz ślad w dwóch miejscach:
 - plik smoke'u: linia `- [ ] D<n> …` → `- [x] D<n> … → <poprawione w <sha 12 znaków> | zostaw jak jest | odłożone | sprawdzone: <co widać>>`;
 - `docs/completed/<zadanie>/known-issues.md`, sekcja `## Decyzje operatora`: na końcu wiersza tej decyzji dopisz
@@ -191,12 +199,14 @@ Wynik podajesz operatorowi jednym zdaniem w podsumowaniu (punkt 2). W trybie po 
    push tylko po zgodzie operatora, bo push na gałąź główną zwykle uruchamia wdrożenie). Dokumenty: plik smoke'u, `docs/completed/<zadanie>/known-issues.md`,
    plik decyzji zadania, `.claude/projekt.json` (wyjątki projektu), `docs/operator/odlozone.md`, dokument ustaleń `docs/operator/<data>-<zadanie>-makiety-ustalenia.md`
    i zrzuty z `docs/completed/<zadanie>/visual-diff/` (`ocena/`, `zgloszenia/`) — te, które się zmieniły.
+   Tuż przed tym commitem uruchom `node .claude/scripts/bramki/formatowanie.mjs --pliki <te pliki tekstowe, po przecinku>`: CI projektu może sprawdzać format.
 2. Zdanie o otwartych sprawach: pole `zdanie` z `node .claude/scripts/smoke/otwarte.mjs --zadanie <zadanie>` 1:1 (liczy pliki po
    commicie), potem ile poprawek w sesji. Nie piszesz, że wszystko zamknięte, dopóki zdanie nie brzmi „Otwarte: brak …”.
    Pozycje z pola `smoke.poDeployuLista` wymień krótko jako „Czeka na wdrożenie”: nie blokują PR. Zdanie, które do podsumowania
    dopisuje slot `references/stack.md`, sekcja „Punkty wizualne”, stoi tutaj.
-3. Ostatnia linia: „Następny krok: /clear, potem /dev-pr 3 --bez-merge --czesc 1”, gdy podsumowanie zadania
-   (`docs/completed/<zadanie>/<zadanie>-podsumowanie.md`) ma sekcję „Części PR”; bez niej „Następny krok: /clear, potem
+3. Ostatnia linia: „Następny krok: /clear, potem /dev-pr 3 --bez-merge --czesc <numer>”, gdy podsumowanie zadania
+   (`docs/completed/<zadanie>/<zadanie>-podsumowanie.md`) ma sekcję „Części PR”. Numer bierzesz z linii „Wysyłka po smoke'u” pod
+   tabelą (część scalona w trakcie zadania nie jest już do wysłania; bez tej linii: 1). Bez sekcji „Następny krok: /clear, potem
    /dev-pr 3 --bez-merge”. `/dev-pr` w tej sesji nie uruchamiasz: smoke i PR w jednej sesji kosztują kilka razy więcej.
    Pod linią jedno zdanie po ludzku: `--bez-merge` znaczy, że PR i tury poprawek idą same, a zmiany wejdą do głównej wersji
    dopiero po „tak” operatora na jedno pytanie (vibersi: operator nie zrozumiał flagi i uruchomił wariant z automatycznym merge'em).

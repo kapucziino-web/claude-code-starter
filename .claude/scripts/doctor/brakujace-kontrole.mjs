@@ -3,7 +3,9 @@
 // i Exam Platform miesiacami dzialaly bez kontroli martwego kodu i rozmiaru strony, a zaden raport o tym nie mowil.
 // Kazdy brak to osobny wiersz UWAGA z komenda naprawy, zaden nie blokuje; komplet to jeden wiersz OK.
 //
-// Uzycie: node brakujace-kontrole.mjs <katalog-projektu>
+// Uzycie: node brakujace-kontrole.mjs <katalog-projektu> [--propozycje]
+//   --propozycje: tylko kontrole, ktore mozna dodac i ktorych operator nie odrzucil (wiersz: nazwa, szczegol, naprawa, klucz odmowy).
+//   Wola je /sync-template przy kazdej aktualizacji: AA Exam mial aktualny szablon i nikt nie powiedzial, ze brakuje mu dwoch kontroli.
 //   Ochrona galezi i czas CI ida przez `gh api`; bez logowania, sieci albo repo na GitHubie trafiaja do „nie sprawdzono”.
 
 import { execFile } from 'node:child_process'
@@ -12,14 +14,18 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { KATALOG_MIGRACJI, maPaczke, PACZKA as PACZKA_BAZY, WERSJA_PACZKI as WERSJA_BAZY } from '../baza/baza-testowa.mjs'
 import { PLIKOW_NA_CZESC } from '../bramki/ci.mjs'
 import { git } from '../bramki/diff.mjs'
-import { KONFIGURACJE, LISTA_WARIANTU, packageJson, PACZKI, wariantMa } from '../bramki/narzedzia.mjs'
+import { KONFIGURACJE, LISTA_WARIANTU, packageJson, PACZKI, TS_MAKS, tsZaNowy, wariantMa } from '../bramki/narzedzia.mjs'
+import { KATALOG_ROBOCZY } from '../bramki/stryker.mjs'
 import { interfejsWebowy, pakietyProjektu, zaleznosciManifestu } from '../stack/projekt.mjs'
+import { ustawieniaProjektu } from '../stack/ustawienia-projektu.mjs'
 
 /** @typedef {[element: string, stan: 'OK' | 'UWAGA' | 'nie dotyczy', szczegol: string, naprawa: string]} Wiersz */
 /** `brak` = wiersz UWAGA; `jest` i `niesprawdzone` ida do zbiorczego wiersza; null = kontrola nie dotyczy projektu. */
-/** @typedef {{ nazwa: string, stan: 'jest' | 'brak' | 'niesprawdzone', szczegol: string, naprawa: string }} Kontrola */
+/** `klucz` = pole odmowy w `.claude/projekt.json`; bez klucza braku nie proponujemy (wolne CI to usprawnienie, a nie brak kontroli). */
+/** @typedef {{ nazwa: string, stan: 'jest' | 'brak' | 'niesprawdzone', szczegol: string, naprawa: string, klucz?: string }} Kontrola */
 
 const SZABLON = '.claude/templates/bramki'
 const INSTRUKCJA_CI = '.claude/templates/ci/README.md'
@@ -52,33 +58,44 @@ function uszkodzonyManifest(projekt) {
 /** @param {string} nazwa @param {string} powod @returns {Kontrola} */
 const niesprawdzona = (nazwa, powod) => ({ nazwa, stan: 'niesprawdzone', szczegol: powod, naprawa: '—' })
 
-/** @param {string} projekt @param {string} katalog @param {'knip' | 'sizeLimit'} klucz */
+/** @typedef {'knip' | 'sizeLimit' | 'stryker'} KluczNarzedzia */
+
+/** @param {string} projekt @param {string} katalog @param {KluczNarzedzia} klucz */
 function maKonfiguracje(projekt, katalog, klucz) {
   return KONFIGURACJE[klucz].some((p) => existsSync(join(projekt, katalog, p))) || PACZKI[klucz] in packageJson(join(projekt, katalog))
+}
+
+/** @param {string} projekt @param {string} katalog pakiet, do ktorego trafia paczka @returns {string} polecenie menedzera projektu bez nazw paczek */
+function dodaniePaczki(projekt, katalog) {
+  const maBlokade = (/** @type {string} */ plik) => existsSync(join(projekt, katalog, plik)) || existsSync(join(projekt, plik))
+  // W korzeniu workspaces pnpm i yarn chca potwierdzenia, ze paczka ma trafic wlasnie tam.
+  const pnpm = `pnpm add -D -E${katalog === '.' && existsSync(join(projekt, 'pnpm-workspace.yaml')) ? ' -w' : ''}`
+  const yarn = `yarn add -D -E${'workspaces' in packageJson(join(projekt, katalog)) ? ' -W' : ''}`
+  return maBlokade('pnpm-lock.yaml') ? pnpm : maBlokade('yarn.lock') ? yarn : maBlokade('bun.lock') ? 'bun add -d -E' : 'npm install -D -E'
+}
+
+/** @param {KluczNarzedzia} klucz @returns {Record<string, string>} paczki narzedzia z listy szablonu: glowna i jej dodatki (`@<narzedzie>/…`) */
+function paczkiWariantu(klucz) {
+  const wersje = packageJson(dirname(LISTA_WARIANTU)).devDependencies
+  const zakres = PACZKI[klucz].startsWith('@') ? PACZKI[klucz].split('/')[0] : `@${PACZKI[klucz]}`
+  return Object.fromEntries(Object.entries(typeof wersje === 'object' && wersje !== null ? wersje : {}).filter(([n]) => n === PACZKI[klucz] || n.startsWith(`${zakres}/`)))
 }
 
 /**
  * Komenda, ktora instaluje paczki w wersjach z szablonu i kopiuje wzor konfiguracji. Kopia na koncu: po nieudanej instalacji nie zostaje
  * nowy plik, ktorego hook blokady-bramek nie pozwoli juz usunac.
  * @param {string} projekt @param {string} katalog pakiet, w ktorym ma stanac narzedzie
- * @param {'knip' | 'sizeLimit'} klucz @param {{ wzor: string, cel: string }} plik
+ * @param {KluczNarzedzia} klucz @param {{ wzor: string, cel: string }} plik @param {string[]} [przygotowanie] polecenia miedzy instalacja a kopia
  */
-function instalacja(projekt, katalog, klucz, { wzor, cel }) {
-  const wersje = packageJson(dirname(LISTA_WARIANTU)).devDependencies
-  const paczki = Object.entries(typeof wersje === 'object' && wersje !== null ? wersje : {})
-    .filter(([n]) => n === PACZKI[klucz] || n.startsWith(`@${PACZKI[klucz]}/`)).map(([n, v]) => `${n}@${v}`)
-  const maBlokade = (/** @type {string} */ plik) => existsSync(join(projekt, katalog, plik)) || existsSync(join(projekt, plik))
-  // W korzeniu workspaces pnpm i yarn chca potwierdzenia, ze paczka ma trafic wlasnie tam.
-  const pnpm = `pnpm add -D -E${katalog === '.' && existsSync(join(projekt, 'pnpm-workspace.yaml')) ? ' -w' : ''}`
-  const yarn = `yarn add -D -E${'workspaces' in packageJson(join(projekt, katalog)) ? ' -W' : ''}`
-  const menedzer = maBlokade('pnpm-lock.yaml') ? pnpm : maBlokade('yarn.lock') ? yarn : maBlokade('bun.lock') ? 'bun add -d -E' : 'npm install -D -E'
+function instalacja(projekt, katalog, klucz, { wzor, cel }, przygotowanie = []) {
+  const paczki = Object.entries(paczkiWariantu(klucz)).map(([n, v]) => `${n}@${v}`)
   const kopia = maKonfiguracje(projekt, katalog, klucz) ? [] : [`cp ${katalog === '.' ? '' : '../'.repeat(katalog.split('/').length)}${SZABLON}/${wzor} ${cel}`]
-  return [...(katalog === '.' ? [] : [`cd ${katalog}`]), `${menedzer} ${paczki.join(' ')}`, ...kopia].join(' && ')
+  return [...(katalog === '.' ? [] : [`cd ${katalog}`]), `${dodaniePaczki(projekt, katalog)} ${paczki.join(' ')}`, ...przygotowanie, ...kopia].join(' && ')
 }
 
 /**
  * Ta sama regula co w bramce (narzedzia.mjs): paczka i konfiguracja w jednym pakiecie. Narzedzie w korzeniu obejmuje cale workspaces.
- * @param {string} projekt @param {'knip' | 'sizeLimit'} klucz @param {string[]} katalogi pakiety, w ktorych kontrola ma byc
+ * @param {string} projekt @param {KluczNarzedzia} klucz @param {string[]} katalogi pakiety, w ktorych kontrola ma byc
  * @returns {string | undefined} pierwszy pakiet bez kontroli
  */
 function pakietBezNarzedzia(projekt, klucz, katalogi) {
@@ -102,6 +119,7 @@ export function kontrolaMartwegoKodu(projekt) {
     stan: brak ? 'brak' : 'jest',
     szczegol: 'nikt nie wykrywa nieużywanych plików, funkcji i paczek (knip)',
     naprawa: brak ? instalacja(projekt, brak, 'knip', { wzor: 'knip.json', cel: 'knip.json' }) : '—',
+    klucz: 'kontrolaMartwegoKodu',
   }
 }
 
@@ -121,6 +139,67 @@ export function kontrolaRozmiaru(projekt) {
     stan: brak ? 'brak' : 'jest',
     szczegol: `nikt nie zatrzyma zmiany, po której strona ładuje się dłużej (${PACZKI.sizeLimit})`,
     naprawa: brak ? `${instalacja(projekt, brak, 'sizeLimit', wzor)}, potem ustaw limit tuż nad obecnym rozmiarem` : '—',
+    klucz: 'kontrolaRozmiaru',
+  }
+}
+
+/**
+ * Baza w pamieci, na ktorej builder sprawdza migracje, gdy lokalny Supabase nie dziala. Vibersi 27.12: 5 jednostek z migracjami bez zadnej bazy,
+ * bo paczki nie bylo, a doctor o tym nie mowil. Czy lokalny Supabase akurat dziala, doctor nie rozstrzyga: przy autopilocie bywa wylaczony.
+ * @param {string} projekt @returns {Kontrola | null}
+ */
+export function kontrolaMigracji(projekt) {
+  const katalog = join(projekt, KATALOG_MIGRACJI)
+  if (!existsSync(katalog) || !readdirSync(katalog).some((p) => p.endsWith('.sql'))) return null
+  const nazwa = 'próba migracji'
+  if (!existsSync(join(projekt, 'package.json'))) return niesprawdzona(nazwa, 'package.json nie jest w korzeniu projektu')
+  if (uszkodzonyManifest(projekt) === 'package.json') return niesprawdzona(nazwa, 'uszkodzony package.json')
+  // Swiezy klon bez node_modules: paczka jest wybrana, brakuje tylko instalacji zaleznosci.
+  if (zaleznosci(projekt, '.').has(PACZKA_BAZY) && !maPaczke(projekt)) return niesprawdzona(nazwa, `${PACZKA_BAZY} jest w package.json, ale nie jest zainstalowana`)
+  const knip = KONFIGURACJE.knip.find((p) => existsSync(join(projekt, p)))
+  const wyjatek = knip && !readFileSync(join(projekt, knip), 'utf8').includes(PACZKA_BAZY) ? `, potem dopisz "${PACZKA_BAZY}" do ignoreDependencies w ${knip}` : ''
+  return {
+    nazwa,
+    stan: maPaczke(projekt) ? 'jest' : 'brak',
+    szczegol: `bez uruchomionego lokalnego Supabase autopilot nie sprawdzi migracji i uprawnień na żadnej bazie (${PACZKA_BAZY})`,
+    naprawa: `${dodaniePaczki(projekt, '.')} ${PACZKA_BAZY}@${WERSJA_BAZY}${wyjatek}`,
+    klucz: 'kontrolaMigracji',
+  }
+}
+
+/** @param {string} projekt @param {string} katalog @returns {string | null} zainstalowany TypeScript, a bez instalacji zakres z package.json */
+function wersjaTs(projekt, katalog) {
+  const manifesty = [join(projekt, katalog), projekt].map((k) => packageJson(k))
+  const zainstalowany = [join(projekt, katalog), projekt].map((k) => packageJson(join(k, 'node_modules', 'typescript')).version)
+  const zakresy = manifesty.flatMap((m) => [m.devDependencies, m.dependencies]).map((z) => (z && typeof z === 'object' ? /** @type {Record<string, unknown>} */ (z).typescript : null))
+  return [...zainstalowany, ...zakresy].filter((w) => typeof w === 'string')[0] ?? null
+}
+
+/**
+ * Stryker psuje zmieniony kod i sprawdza, czy testy to zauwaza. Bez niego agenci pisza wlasne skrypty mutacji: w Exam Platform (27.12.2026)
+ * zajelo to ok. 45 minut jednego zadania, a doctor nie mowil, ze narzedzia brakuje.
+ * @param {string} projekt @returns {Kontrola | null}
+ */
+export function kontrolaSilyTestow(projekt) {
+  const nazwa = 'siła testów'
+  // Wzor szablonu dziala z jednym runnerem testow (paczka `@…/<runner>-runner`); projekt z innym albo bez testow nie ma czego dodac.
+  const runner = Object.keys(paczkiWariantu('stryker')).flatMap((n) => /\/(\w+)-runner$/.exec(n)?.[1] ?? [])[0]
+  if (!runner || !wariantMa('stryker')) return null
+  const uszkodzony = uszkodzonyManifest(projekt)
+  if (uszkodzony) return niesprawdzona(nazwa, `uszkodzony ${uszkodzony}`)
+  const katalogi = pakietyProjektu(projekt).filter((k) => zaleznosci(projekt, k).has(runner))
+  if (!katalogi.length) return null
+  const brak = pakietBezNarzedzia(projekt, 'stryker', katalogi)
+  const ts = wersjaTs(projekt, brak ?? '.')
+  if (brak && ts && tsZaNowy(ts)) return niesprawdzona(nazwa, `Stryker wymaga TypeScript < ${TS_MAKS.join('.')}, a projekt ma ${ts}`)
+  const [cel] = KONFIGURACJE.stryker
+  const ignorowany = ['.', brak ?? '.'].some((k) => existsSync(join(projekt, k, '.gitignore')) && readFileSync(join(projekt, k, '.gitignore'), 'utf8').includes(KATALOG_ROBOCZY))
+  return {
+    nazwa,
+    stan: brak ? 'brak' : 'jest',
+    szczegol: 'nikt nie sprawdza, czy testy zauważą zepsuty kod (Stryker)',
+    naprawa: brak ? instalacja(projekt, brak, 'stryker', { wzor: cel, cel }, ignorowany ? [] : [`printf '\\n${KATALOG_ROBOCZY}/\\n' >> .gitignore`]) : '—',
+    klucz: 'kontrolaSilyTestow',
   }
 }
 
@@ -170,7 +249,7 @@ export function kontrolaTestowCi(projekt) {
     if (!ile) return null
     // Testy moze wolac skrypt o innej nazwie (`npm run check`), wiec przy istniejacym CI nie twierdzimy, ze ich nie ma.
     if (ci) return niesprawdzona('testy w CI', 'nie rozpoznano ich uruchomienia w .github/workflows/')
-    return { nazwa: 'testy w CI', stan: 'brak', szczegol: 'projekt nie ma CI, więc GitHub nie uruchamia testów przy PR-ze', naprawa: `skopiuj wzór CI: ${INSTRUKCJA_CI}` }
+    return { nazwa: 'testy w CI', stan: 'brak', szczegol: 'projekt nie ma CI, więc GitHub nie uruchamia testów przy PR-ze', naprawa: `skopiuj wzór CI: ${INSTRUKCJA_CI}`, klucz: 'kontrolaTestowCi' }
   }
   const jednymCiagiem = ile > PLIKOW_NA_CZESC && !PODZIAL_TESTOW.test(ci)
   return {
@@ -205,7 +284,7 @@ async function kontrolaOchrony(projekt) {
     || (Array.isArray(reguly) && reguly.some((r) => r?.type === 'required_status_checks'))
   // Bez odpowiedzi o regulach nie wiemy, czy ich nie ma, czy plan GitHuba ich nie daje prywatnemu repo.
   if (!jest && !reguly) return niesprawdzona(nazwa, BEZ_GH)
-  return { nazwa, stan: jest ? 'jest' : 'brak', szczegol: `na ${galaz} można scalić PR z czerwonym CI`, naprawa: `ustaw wymagany zielony check, kroki: ${INSTRUKCJA_CI} („Ochrona gałęzi”)` }
+  return { nazwa, stan: jest ? 'jest' : 'brak', szczegol: `na ${galaz} można scalić PR z czerwonym CI`, naprawa: `ustaw wymagany zielony check, kroki: ${INSTRUKCJA_CI} („Ochrona gałęzi”)`, klucz: 'kontrolaOchronyGalezi' }
 }
 
 /**
@@ -254,15 +333,30 @@ export function wierszeKontroli(lista) {
 /** @param {string} projekt @returns {Promise<Wiersz[]>} */
 export async function brakujaceKontrole(projekt) {
   const [ochrona, czas] = await Promise.all([kontrolaOchrony(projekt), kontrolaCzasuCi(projekt)])
-  return wierszeKontroli([kontrolaMartwegoKodu(projekt), kontrolaRozmiaru(projekt), kontrolaTestowCi(projekt), ochrona, czas])
+  return wierszeKontroli([kontrolaMartwegoKodu(projekt), kontrolaRozmiaru(projekt), kontrolaMigracji(projekt), kontrolaSilyTestow(projekt), kontrolaTestowCi(projekt), ochrona, czas])
+}
+
+/**
+ * Brak, o ktory pytamy operatora. Odmowa zapisana w pliku ustawien projektu obowiazuje w /sync-template i w /dev-plan.
+ * @param {string} projekt @param {Kontrola | null} kontrola
+ * @returns {boolean}
+ */
+export function doZaproponowania(projekt, kontrola) {
+  return kontrola?.stan === 'brak' && Boolean(kontrola.klucz) && ustawieniaProjektu(projekt).dane[kontrola.klucz ?? ''] !== 'nie'
+}
+
+/** @param {string} projekt @returns {Promise<string[][]>} */
+async function propozycje(projekt) {
+  const lista = [kontrolaMartwegoKodu(projekt), kontrolaRozmiaru(projekt), kontrolaMigracji(projekt), kontrolaSilyTestow(projekt), kontrolaTestowCi(projekt), await kontrolaOchrony(projekt)]
+  return lista.flatMap((k) => (k && doZaproponowania(projekt, k) ? [[k.nazwa, k.szczegol, k.naprawa, k.klucz ?? '']] : []))
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const projekt = process.argv[2]
-  if (!projekt) {
-    process.stderr.write('Użycie: node brakujace-kontrole.mjs <katalog-projektu>\n')
+  const [projekt, tryb] = process.argv.slice(2)
+  if (!projekt || (tryb && tryb !== '--propozycje')) {
+    process.stderr.write('Użycie: node brakujace-kontrole.mjs <katalog-projektu> [--propozycje]\n')
     process.exit(2)
   }
-  const wiersze = await brakujaceKontrole(projekt)
+  const wiersze = tryb ? await propozycje(projekt) : await brakujaceKontrole(projekt)
   if (wiersze.length) process.stdout.write(`${wiersze.map((w) => w.join('\t')).join('\n')}\n`)
 }

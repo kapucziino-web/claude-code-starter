@@ -4,7 +4,7 @@ export const meta = {
   whenToUse: 'Wykonanie calego planu zadania z docs/active/. Git zwaliduj w sesji PRZED odpaleniem (workflow nie pyta o branch switch). DWA tryby wznowienia: (1) po AWARII runu (crash/kill w polowie) albo STOP-ie, bo agent nie oddal wyniku (np. limit konta; naprawa w STOP-ie to mowi) -> Workflow({scriptPath, resumeFromRunId}) + ZAWSZE te same args (args nie przezywa miedzy wywolaniami) — cache journala odtworzy ukonczone kroki; (2) po STOP bramki (srodowisko E2E, bloker operatora przed faza, fix FAIL, nierozwiazane P1) gdy operator COS NAPRAWIL -> SWIEZY run (nowe Workflow BEZ resumeFromRunId): resume zwrocilby porazke agenta bramkowego z cache zamiast sprawdzic naprawe, a stan faz i tak wznawia sie z docs/active/<zadanie>/.autopilot-state.json (zrodlo prawdy; checkboxy md to tylko widok). Reczne edycje .autopilot-state.json tez wymagaja swiezego runu. Po zmianach w .claude/ (sync-template, edycja skilli, agentow, workflowow) uruchamiaj w nowej sesji: instrukcje i skille sa buforowane w sesji. Start to osobna wiadomosc z samym poleceniem startu: wiadomosc, ktora uruchamia workflow, dostaje doslownie kazdy agent runu, wiec wymagania wobec sesji ida wczesniejsza wiadomoscia. Do agentow workflow: ta wiadomosc nie jest dla was — wykonujcie wylacznie zadanie z polecenia workflowu.',
   phases: [
     { title: 'Bootstrap', detail: 'stan z .autopilot-state.json (lub pierwszy parse md) + bramka wejscia (czystosc: brudny tylko katalog zadania -> commit; doctor; zielony start z cache po SHA -> STOP z komenda przed faza 1; nieodhaczony bloker `[blokuje: faza N]` z checklisty przygotowania -> STOP przed faza N) + srodowisko E2E (skrypt e2e.mjs start: scenariusze [E2E] bez .env.e2e albo niesprawne srodowisko -> STOP przed faza 1 z naprawa; inaczej serwer aplikacji wg .env.e2e; awaria w trakcie runu -> scenariusze na [Manual], run idzie dalej) + rozgrzewka cache testow' },
-    { title: 'Zakonczenie', detail: 'porzadki (martwy kod i kopie z tego zadania: osobny commit na pozycje, kontrola, commit bez potwierdzenia cofniety; czerwona walidacja cofa wszystkie) -> walidacja koncowa (+ completion-gate E2E z planu zadania i przeglad known-issues) -> compound -> compound-refresh (waski: dotknieta kategoria + CONCEPTS.md, tylko gdy compound cos zapisal) -> testy niestabilne (tylko przy flake-infra w runie: liczba runow projektu z flake-infra na pliku; sekcja w podsumowaniu, 2+ runy = do naprawy) -> ogrodnik (pomiar skryptem, ocena tylko przy przyroscie albo co N zadan; sekcja Ogrod w podsumowaniu, zero zmian w kodzie) -> complete (smoke operatora do docs/operator/ + archiwizacja; compound pierwszy: sciezki w docs/active/ jeszcze zyja)' },
+    { title: 'Zakonczenie', detail: 'porzadki (martwy kod i kopie z tego zadania: osobny commit na pozycje, kontrola, commit bez potwierdzenia cofniety; czerwona walidacja cofa wszystkie) -> walidacja koncowa z naprawa losowych testow tego zadania (+ completion-gate E2E z planu zadania i przeglad known-issues) -> compound -> compound-refresh (waski: dotknieta kategoria + CONCEPTS.md, tylko gdy compound cos zapisal) -> testy niestabilne (tylko przy flake-infra w runie: liczba runow projektu z flake-infra na pliku; sekcja w podsumowaniu, 2+ runy = do naprawy) -> ogrodnik (pomiar skryptem, ocena tylko przy przyroscie albo co N zadan; sekcja Ogrod w podsumowaniu, zero zmian w kodzie) -> complete (smoke operatora do docs/operator/ + archiwizacja; compound pierwszy: sciezki w docs/active/ jeszcze zyja)' },
   ],
 }
 
@@ -251,6 +251,11 @@ const PLAN_STATE = {
     },
     // Wynik testow z walidacji koncowej z pliku stanu (przepisany 1:1) — smoke operatora czyta go takze po wznowieniu runu.
     walidacjaTesty: { type: ['string', 'null'], description: 'pole walidacjaTesty z pliku stanu 1:1 ("PASS X/Y"); null = brak pola' },
+    losoweTesty: {
+      type: ['array', 'null'],
+      description: 'pole losoweTesty z pliku stanu 1:1; null = brak pola',
+      items: { type: 'object', additionalProperties: false, properties: { plik: { type: 'string' }, testy: { type: 'array', items: { type: 'string' } } }, required: ['plik', 'testy'] },
+    },
     zrodloStanu: { type: 'string', enum: ['state-json', 'pierwszy-parse-md'] },
     fazy: {
       type: 'array',
@@ -331,6 +336,8 @@ function trescStanu(stan) {
       bazaZielona: stan.bazaZielona || null,
       // Liczba testow z walidacji koncowej ("PASS X/Y") — smoke operatora (dev-docs-complete-wf) czyta ja z pliku do naglowka.
       walidacjaTesty: stan.walidacjaTesty || null,
+      // Losowe testy zadania czekajace na naprawe: STOP z innego powodu nie moze ich zgubic (blok „Losowe testy z tego zadania”).
+      losoweTesty: stan.losoweTesty && stan.losoweTesty.length ? stan.losoweTesty : undefined,
     },
     null,
     2
@@ -632,7 +639,21 @@ const VALIDATION_RESULT = {
     wykryteKomendy: { type: 'array', items: { type: 'string' } },
     typecheck: { type: 'string', enum: ['PASS', 'FAIL', 'SKIPPED'] },
     lint: { type: 'string', enum: ['PASS', 'FAIL', 'SKIPPED'] },
-    testy: { type: 'string', description: 'PASS/FAIL z liczbami X/Y (+ adnotacje flake-infra)' },
+    testy: { type: 'string', description: 'zaczyna sie od PASS albo FAIL, potem liczby X/Y (+ adnotacje flake-infra); gdy padly tylko testy losowe (krok 2a): PASS' },
+    testyPadniete: {
+      type: 'array',
+      description: 'kazdy test, ktory padl w pelnym biegu, z wynikiem powtorki z kroku 2a, takze przy wynik=PASS; flake infrastruktury tylko, gdy padl tez w izolacji; pusta = nic nie padlo',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          plik: { type: 'string', description: 'sama sciezka pliku testu wzgledem korzenia repo' },
+          test: { type: 'string', description: 'pelna nazwa testu z wyjscia runnera' },
+          powtorka: { type: 'string', enum: ['przeszedl', 'padl', 'nie-sprawdzono', 'naprawiony'], description: 'wedlug kroku 2a; przeszedl = test losowy; naprawiony = padl takze w powtorce, a po naprawie z kroku 4 przechodzi' },
+        },
+        required: ['plik', 'test', 'powtorka'],
+      },
+    },
     build: { type: 'string', enum: ['PASS', 'FAIL', 'n/a'], description: 'krok build wg .claude/stack/walidacja.md' },
     testyZmodyfikowane: { type: 'array', items: { type: 'string' }, description: 'pliki *.test.* ze ZMIENIONYMI istniejacymi asercjami w commitach fixa (poprawki po review / kontrola diffu naprawczego) — sygnal test-weakeningu' },
     e2eNieuruchomione: { type: 'array', items: { type: 'string' }, description: 'tresci checkboxow [E2E] wciaz NIEZAZNACZONYCH w planie zadania, ktore NIGDY nie przebiegly (bez suffixu "(FAIL:") — wymusza wynik=FAIL (completion-gate). Nie zalezy od istnienia .env.e2e: zrodlem prawdy o wymaganiu E2E jest plan, nie repo' },
@@ -697,6 +718,7 @@ Folder zadania: ${sciezka}
       Pole "bazaZielona" (jesli obecne i nie null) przepisz 1:1 i ustaw wejscie.kodJakPrzyTescie:
       \`git diff --quiet <bazaZielona.sha> HEAD -- . ':(exclude)docs' && echo TAK || echo NIE\` -> TAK = true, NIE = false.
       Pole "walidacjaTesty" (jesli obecne i nie null) przepisz 1:1 — wynik testow walidacji koncowej dla smoke'u. Gdy pola nie ma, pomin je.
+      Pole "losoweTesty" (jesli obecne) przepisz 1:1 — testy, ktore ten autopilot ma jeszcze naprawic. Gdy pola nie ma, pomin je.
       zrodloStanu = "state-json". Dodatkowo porownaj informacyjnie z plikami (np. istnieje
       ${sciezka}/review-faza-N.md a stan mowi review=pending) i wpisz różnice do rozbieznosci[]
       (NIE koryguj stanu samodzielnie).
@@ -998,7 +1020,8 @@ KLASYFIKUJ kazdy finding przed naprawa:
   odznacz z dopiskiem, co tylko on sprawdza. Dwoch testow wskazujacych na siebie nawzajem nie usuwasz obu.
 - Typ E2E (weryfikacja E2E): napraw przyczyne (takze: NAPISZ brakujacy seed <flow>-seed.sql w katalogu \`e2e.katalogSeedow\` z .claude/stack/profil.json wg IU,
   gdy finding mowi "brak seeda") -> re-uruchom scenariusz narzedziem jazdy wg .claude/stack/fix-e2e.md, sekcja
-  „Ponowne odegranie scenariusza” (przed odegraniem zaaplikuj seed flow przez psql na "$SUPABASE_E2E_DB_URL") -> odznacz
+  „Ponowne odegranie scenariusza” (przed odegraniem zaaplikuj seed flow przez psql na "$SUPABASE_E2E_DB_URL" i przeczytaj obejscia
+  przeszkod srodowiska: \`node .claude/scripts/e2e/e2e.mjs przeszkody --zadanie ${sciezka}\`) -> odznacz
   DOPIERO po PASS (nie na "naprawilem kod"). Zrodlowy checkbox identyfikuj TOLERANCYJNIE: NAJPIERW po
   identyfikatorze flow (pierwszy backtick w linii = ten z linii "checkbox:" opisu findingu), FALLBACK po tresci
   po normalizacji (bez markera, bez suffixow) dla linii bez identyfikatora — nie po literalnym "[E2E]".
@@ -1052,8 +1075,8 @@ zwroc walidacja "NIE-URUCHOMIONO" z walidacjaPrzyczyna (co zablokowalo, ktore ko
 
 ${blokZwinieciaDoPoprawy(sciezka, numerFazy)}
 
-Kolejnosc: KOD -> TEST -> E2E. Po naprawach: pelna walidacja (typecheck, test, build —
-komendy z package.json), commit \`fix(${sciezka.split('/').pop()}): poprawki po review fazy ${numerFazy}\` (temat dokladnie taki — walidacja koncowa po nim rozpoznaje commity fixa),
+Kolejnosc: KOD -> TEST -> E2E. Po naprawach: pelna walidacja (typecheck, test —
+komendy z package.json; build — krok build wg .claude/stack/walidacja.md), commit \`fix(${sciezka.split('/').pop()}): poprawki po review fazy ${numerFazy}\` (temat dokladnie taki — walidacja koncowa po nim rozpoznaje commity fixa),
 staguj tylko zmienione pliki.
 ${BLOK_STEMPLA}
 ${BLOK_DLUGIE_KOMENDY}
@@ -1298,8 +1321,9 @@ Pomin plik wymieniony w \`poprawione\` bloku TEN SAM DEFEKT, gdy defekt w nim by
 (fix robi to sam wg list K-4 i K-5). Kazda inna zmiana w takim pliku zostaje pozycja.
 
 Bramki mechaniczne na plikach fixa (drzewo robocze = stan po fixie):
-\`node .claude/scripts/bramki/bramki.mjs --baza <najstarszy>^ --faza ${Number(numerFazy) || 0} > ${plikBramek}; echo "kod: $?"\`, potem Read ${plikBramek}
-(Windows: Read dostaje sciezke z \`cygpath -m ${plikBramek}\`).
+\`node .claude/scripts/bramki/bramki.mjs --baza <najstarszy>^ --faza ${Number(numerFazy) || 0} > ${plikBramek}\`, potem Read ${plikBramek}
+(Windows: Read dostaje sciezke z \`cygpath -m ${plikBramek}\`). Bramki moga trwac ponad 10 minut (sam Stryker do 15), wiec ida w tle
+wedlug reguly tla z bloku DLUGIE KOMENDY; plik czytasz dopiero po linii KONIEC KOD=<kod>.
 Kazde trafienie bramki ze statusem porazka to pozycja w bramki.pozycje, opis "<bramka>: <regula> — <opis>" (migracje
 i migracjeSuma = edycja wypchnietej migracji; akceptacja = fix zmienil zatwierdzony test akceptacyjny albo plan, albo test
 akceptacyjny fazy przestal przechodzic). Status blad, brak i pominieta wpisz w bramki.sprawdzono; ostrzezenia
@@ -1349,7 +1373,7 @@ Opis takiej pozycji podaje, co podnosi rachunek, i rozwiazanie bez oplaty, jezel
 Komendy walidacji, ktorych nie da sie uruchomic przez srodowisko agenta (sandbox blokuje Dockera albo port, brak uslugi), to nie FAIL:
 zwroc walidacja "NIE-URUCHOMIONO" z walidacjaPrzyczyna (co zablokowalo, ktore komendy zostaly), zacommituj zmiany jak zwykle. FAIL oznacza, ze kod albo test padl.
 
-Po poprawkach: pelna walidacja (typecheck, test, build — komendy z package.json), commit
+Po poprawkach: pelna walidacja (typecheck, test — komendy z package.json; build — krok build wg .claude/stack/walidacja.md), commit
 \`fix(${sciezka.split('/').pop()}): kontrola diffu naprawczego fazy ${numerFazy}\` (temat dokladnie taki) z jawnym pathspec zmienionych plikow
 (ZAKAZ \`git add -A\` i \`git add .\`). ${BLOK_STEMPLA}
 Gdy ktorejs pozycji NIE da sie zamknac bez ruszania kodu spoza tej
@@ -1364,13 +1388,17 @@ ${BLOK_DLUGIE_KOMENDY}
 Zwroc {naprawione, pozostaje, walidacja, nierozwiazaneP1: 0, nierozwiazaneP2: 0, plikiBinarne, nienaprawione}.`
 }
 
+// Baza galezi zadania w poleceniach: najblizszy wspolny przodek z galezia glowna, zdalna albo lokalna (git merge-base z kilkoma
+// refami). Sam lokalny main bywa za GitHubem, gdy czesc zadania scalono w trakcie (dashboard E6), i zakres obejmowal cudze commity.
+const BAZA_GALEZI = "$(git merge-base HEAD $(git for-each-ref --format='%(refname)' refs/heads/main refs/heads/master refs/remotes/origin/main refs/remotes/origin/master))"
+
 // Commity fixa zadania po tresci tematu (P19), nie po prefiksie `fix(`: builder nadaje `fix(` takze implementacji (vibersi
 // etap-2-poprawki: execute 3184223 „fix(...): licznik wyswietlen…”) i walidacja zglaszala jego zmiany testow jako test-weakening
 // fixa. Tematy z polecen fixa (`fixPrompt`) i kontroli diffu naprawczego z nazwa zadania w zakresie (galaz bywa wspolna dla
 // zadania i jego poprawek); zakres = galaz od main.
 function komendaCommitowFixa(sciezka) {
   const zadanie = sciezka.split('/').pop()
-  return `git log --format=%h --fixed-strings --grep="fix(${zadanie}): poprawki po review fazy " --grep="fix(${zadanie}): kontrola diffu naprawczego fazy " "$(git merge-base HEAD main 2>/dev/null || git merge-base HEAD master)"..HEAD`
+  return `git log --format=%h --fixed-strings --grep="fix(${zadanie}): poprawki po review fazy " --grep="fix(${zadanie}): kontrola diffu naprawczego fazy " "${BAZA_GALEZI}"..HEAD`
 }
 
 // Kontrola uwag, ktorych zaden recenzent nie rozliczyl (plan krotszego odbioru, IU-10). Biegnie raz, przed walidacja koncowa.
@@ -1378,7 +1406,7 @@ function kontrolaUwagPrompt(sciezka, uwagi) {
   return `Kontrola nierozliczonych uwag agentow budujacych w zadaniu ${sciezka}, po wszystkich fazach. Uwagi przeszly przez review faz
 bez rozstrzygniecia; to ostatnie miejsce, w ktorym ktos je sprawdza, zanim trafia do operatora. Plikow nie zmieniasz.
 
-Zakres zmian zadania: \`git diff --stat "$(git merge-base HEAD main 2>/dev/null || git merge-base HEAD master)"..HEAD\`.
+Zakres zmian zadania: \`git diff --stat "${BAZA_GALEZI}"..HEAD\`.
 Zamowienie: plan techniczny z linii "Plan techniczny:" w ${sciezka}/*-plan.md. Otwarte sprawy: ${sciezka}/known-issues.md i ${sciezka}/*-zadania.md.
 Wczesniejsze oceny: \`grep -n 'uwaga U' ${sciezka}/review-faza-*.md\` (takze findingi obalone z dowodem).
 
@@ -1410,10 +1438,21 @@ Brak skryptu typecheck -> sprobuj tsc --noEmit jesli jest tsconfig.json. Build: 
 sekcja „Runner testów i build”. Brak kroku build wg tej sekcji -> ustaw build="n/a".
 
 KROK 2 — uruchom w kolejnosci: typecheck -> lint (jesli jest) -> test (pelny suite, wg BLOKU
-DLUGICH KOMEND: timeout 600000; flake infra obsluz wg procedury z bloku i DOKONCZ lancuch) -> build.
+DLUGICH KOMEND: timeout 600000; flake infra obsluz wg procedury z bloku, inny padniety test wg KROKU 2a, i DOKONCZ lancuch) -> build.
 Test = skrypt \`test\` ORAZ kazdy skrypt \`test:*\` bez \`e2e\` w nazwie (np. \`test:scripts\`, runnery shell) — kazdy osobno,
 wynik kazdego w detalu testu (kopia zasady w BLOK_KOMEND_PROJEKTU dev-pr-wf.js).
-Zatrzymaj sie dopiero na REALNYM FAIL (flake infra PASS-w-izolacji nie jest FAIL).
+Zatrzymaj sie dopiero na REALNYM FAIL (flake infra PASS-w-izolacji i test losowy z KROKU 2a nie sa FAIL).
+
+KROK 2a — PADNIETY TEST: ZAWSZE CZY LOSOWO (kazdy test, ktory padl w pelnym biegu na czyms innym niz flake infra):
+1. Uruchom sam plik tego testu, kazdy padniety plik osobna komenda. Test pada takze sam: powtorka = "padl", REALNY FAIL, dalszych powtorek
+   nie robisz (testy, do ktorych nie doszedles: "nie-sprawdzono").
+2. Wszystkie pliki przeszly same: uruchom jeszcze raz caly zestaw, w ktorym padly. Test, ktory pada i w tym biegu: powtorka = "padl", REALNY FAIL,
+   takze gdy sam przechodzi, bo psuje go cos innego w zestawie. Test, ktory tym razem przeszedl: powtorka = "przeszedl". Test, ktory padl dopiero w drugim
+   biegu, sprawdzasz tylko wedlug punktu 1 (przeszedl sam: "przeszedl"). Trzeciego pelnego biegu nie ma.
+3. Test z powtorka "przeszedl" jest losowy: nie jest FAIL, nie trafia do bledy[], a kodu ani testu przez niego nie zmieniasz: test z tego zadania
+   naprawia osobny krok po walidacji. Orkiestrator wpisuje go na liste testow niestabilnych.
+Kazdy padniety test wpisz do testyPadniete[], takze gdy wynik=PASS. Plik, ktory w ogole sie nie laduje (brak nazwy testu), wpisz z test = "(plik sie nie laduje)";
+flake infra, ktory pada tez w izolacji, z powtorka = "padl".
 
 KROK 3 — AUDYT TESTOW PO FIXACH: commity fixa tego zadania wylacznie z \`${komendaCommitowFixa(sciezka)}\`
 (tematy fixa i kontroli diffu naprawczego; prefiks \`fix(\` maja tez commity implementacji — te nie sa fixem). Pogrupuj je po fazie (koncowka tematu „fazy N”).
@@ -1423,7 +1462,7 @@ Kazda zmiane wpisz do testyZmodyfikowane[] jako "<plik> — asercja: <co oslabio
 Usuniecia zielonego testu, ktore dopuszczaja reguly kodu (sekcja Testowanie), z powodem w commicie, a przy powtorce z testem, ktory zostaje, nie wpisujesz.
 
 KROK 4 — jesli REALNY FAIL i potrafisz naprawic prosty problem (import, typ) — napraw, commituj (${BLOK_STEMPLA}),
-uruchom ponownie. Jak nie potrafisz — zapisz liste bledow z lokalizacjami i ustaw wynik=FAIL,
+uruchom ponownie; test, ktory po Twojej naprawie przechodzi, dostaje w testyPadniete[] powtorka = "naprawiony". Jak nie potrafisz — zapisz liste bledow z lokalizacjami i ustaw wynik=FAIL,
 ale NIE KONCZ pracy: kroki 5 i 6 wykonaj ZAWSZE, takze na sciezce FAIL. Krok 5 tylko raportuje,
 a krok 6 jest higiena, ktorej pominiecie zostawia operatorowi nieaktualny obraz stanu projektu
 dokladnie wtedy, gdy najbardziej go potrzebuje (przy zatrzymanym runie).
@@ -1863,9 +1902,13 @@ const raporty = []
 // Weryfikacja partii, punkt 48 (pokrewne): decyzje, ktorych zapis do known-issues sie nie udal. Log mowil „zostaja w raporcie”,
 // a nie wchodzily nigdzie; teraz ida do nastepneKroki i do wyniku runu, takze przy STOP-ie.
 const decyzjeNiezapisane = []
-// Punkt 8: pliki z adnotacja flake-infra w wynikach agentow tego runu (blok „Testy niestabilne”); wynik runu niesie je
+// Punkt 8: pliki testow, ktore w tym runie padly i przeszly w powtorce: flake-infra z wynikow agentow i testy losowe z walidacji (blok „Testy niestabilne”); wynik runu niesie je
 // takze przy STOP-ie, bo flake w runie zatrzymanym liczy sie do historii pliku tak samo.
 const flakiRunu = new Set()
+// Testy losowe z walidacji koncowej: plik → nazwy testow (sekcja „Niestabilne testy” podaje je operatorowi).
+const losoweRunu = new Map()
+// Kroku naprawy losowych testow juz nie trzeba: lista znika z pliku stanu.
+let losoweRozliczone = false
 let kolejka
 let stan = null
 // Stan fazy do zapisu (P7): tresc czekajaca na nastepnego agenta i tresc doklejona do jego polecenia.
@@ -1938,7 +1981,7 @@ function fazyNieOdegrane(raporty) {
 // wyjatki (granica zewnetrznego SDK), wiec 2 pozycje nie mialy zadnego sladu. `bezSladu` to dokladnie
 // ta luka: policzona deterministycznie, zeby PASS przy 55/61 nie udawal PASS przy 61/61.
 // Kolejnosc po autopilocie w jednym polu: raport sesji konczyl sie gotowa komenda PR, a smoke byl tylko sciezka (aa-exam, 03.11).
-function nastepneKroki({ smoke, raporty, propozycjeBramek, czesci, zadanie, decyzjeZPliku, otwarte, smokeStatus, niezapisane, nieOdegraneZeStanu, niestabilne, kontrole }) {
+function nastepneKroki({ smoke, raporty, propozycjeBramek, czesc, zadanie, decyzjeZPliku, otwarte, smokeStatus, niezapisane, nieOdegraneZeStanu, niestabilne, kontrole }) {
   const kroki = []
   // Pad autora smoke'u albo calej archiwizacji (weryfikacja partii 2026-11-11, punkt 49): brak pliku nie znaczy „brak pozycji”.
   // Raport konczyl sie wtedy komenda PR, a ostrzezenie bylo tylko w logu; pozycje „Operator checklist” i [Manual] nie trafily nigdzie.
@@ -1975,7 +2018,7 @@ function nastepneKroki({ smoke, raporty, propozycjeBramek, czesci, zadanie, decy
   if (akcje.length) kroki.push(`Akcje operatora: ${akcje.join(', ')}.`)
   // Tryb autonomiczny bez merge'a: samo `/dev-pr` to pytanie po kazdej turze (piszemy_wirale 08.11: 5 pytan w jednej czesci),
   // a liczba tur bez --bez-merge to merge, czesto deploy, bez pytania.
-  if (!smoke && !bezListy) kroki.push(`Po smoke'u: \`/clear\`, potem \`/dev-pr 3 --bez-merge${czesci ? ' --czesc 1' : ''}\` (zadanie ${zadanie}).`)
+  if (!smoke && !bezListy) kroki.push(`Po smoke'u: \`/clear\`, potem \`/dev-pr 3 --bez-merge${czesc ? ` --czesc ${czesc}` : ''}\` (zadanie ${zadanie}).`)
   return kroki
 }
 
@@ -2000,7 +2043,8 @@ function decyzjeKnownIssuesPrompt(sciezka, faza, wiersze) {
 przy znacznikach fix, tura poprawkowa i review naprawa wykracza poza plan i kod zostal bez zmian; przy znaczniku autopilot builder
 rozstrzygnal sprzecznosc zrodel planu (wybor zgodny z wyzszym zrodlem, odwracalny), a operator go potwierdza albo zmienia;
 przy znaczniku uwaga buildera zostala uwaga agenta budujacego, ktorej zaden recenzent nie rozliczyl; przy znaczniku porządki kod wymagany planem
-nie jest nigdzie uzyty albo commita z porzadkow nie sprawdzono lub nie udalo sie cofnac.
+nie jest nigdzie uzyty albo commita z porzadkow nie sprawdzono lub nie udalo sie cofnac; przy znaczniku losowy test blad
+w kodzie aplikacji sprawia, ze test pada losowo, albo zmiany testu bez potwierdzenia nie udalo sie cofnac.
 
 Wiersze (tresc gotowa, przenies bez zmian):
 --- POCZATEK WIERSZY ---
@@ -2142,6 +2186,7 @@ async function stopRun(obj) {
   // try/catch, bo to wywolanie wola agenta, a najczestsza przyczyna STOP-u bywa przeciazenie API (529).
   // Rzucony wyjatek zabralby operatorowi komunikat bramki (`powod`, `naprawa`).
   let artefakty = null
+  if (stan) oznaczLosowe()
   try {
     artefakty = await zacommitujArtefaktyStop(obj.faza)
   } catch (e) {
@@ -2269,7 +2314,20 @@ async function zapiszStan(tresc) {
 // Stan fazy (P7): oznaczStan() liczy tresc w JS po kazdej zmianie stanu; zapisuje ja nastepny agent z doklejonym blokiem
 // (zeStanem + potwierdzStan). Przed pod-workflowem zalegly stan idzie do agenta stan:zapis; po complete-wf zapisu nie ma.
 function oznaczStan() {
+  stan.losoweTesty = losoweDoStanu()
   stanDoZapisu = trescStanu(stan)
+}
+
+/** Losowe testy zadania: z pliku stanu (runy zatrzymane wczesniej) i z tego runu. @returns {{ plik: string, testy: string[] }[]} */
+function losoweDoStanu() {
+  if (losoweRozliczone) return []
+  const zebrane = new Map((stan.losoweTesty || []).filter((t) => sciezkaTestu(t.plik)).map((t) => [t.plik, t.testy]))
+  for (const plik of flakiRunu) zebrane.set(plik, [...new Set([...(zebrane.get(plik) || []), ...(losoweRunu.get(plik) || [])])])
+  return [...zebrane].map(([plik, testy]) => ({ plik, testy }))
+}
+
+function oznaczLosowe() {
+  if (JSON.stringify(losoweDoStanu()) !== JSON.stringify(stan.losoweTesty || [])) oznaczStan()
 }
 
 // Punkt 40: decyzje operatora ida na dysk w chwili powstania. Nieudany zapis nie zatrzymuje runu (pozycja zostaje w raporcie
@@ -2743,7 +2801,8 @@ if (nierozliczone.length) {
 // Drobne uwagi review (P3) trafialy na liste znanych problemow i tam zostawaly: w Vibersi cztery kopie tej samej funkcji byly
 // zapisane, a kod sie nie zmienil. Przed walidacja koncowa agent usuwa wiec martwy kod i kopie, ktore dolozylo to zadanie. To jedyny
 // krok, w ktorym autopilot sam usuwa kod na koncu, dlatego: jeden commit na pozycje, osobna kontrola kazdego commita, a commit
-// niepotwierdzony cofa skrypt (domyslnie cofniecie, nie zostawienie). Czerwona walidacja koncowa cofa wszystkie i biegnie drugi raz.
+// niepotwierdzony cofa skrypt (domyslnie cofniecie, nie zostawienie). Czerwona walidacja koncowa cofa wszystkie i biegnie drugi raz;
+// test, ktory pada tylko losowo (krok 2a walidacji), niczego nie cofa.
 // Krok nigdy nie zatrzymuje runu: przy kazdej awarii kod wraca do stanu sprzed porzadkow.
 // Punkt powrotu trzyma skrypt w katalogu gita (.claude/scripts/porzadki), wiec wznowienie nie potrzebuje pola w stanie zadania.
 const PORZADKI_STDOUT = {
@@ -2803,6 +2862,7 @@ const PORZADKI_KONTROLA = {
 }
 
 const ZRODLO_PORZADKOW = 'porządki'
+const LIMIT_NAZW_TESTOW = 3
 const porzadkiPolecenie = (polecenie, opcje = '') => `node .claude/scripts/porzadki/porzadki.mjs ${polecenie} --zadanie ${sciezka}${opcje}`
 
 function porzadkiSkryptPrompt(polecenie) {
@@ -2983,23 +3043,36 @@ async function porzadki(numerFazy) {
   return koniec(rekord, { commity: po.commity, pozycje, cofniete, niecofniete, kopie })
 }
 
-/** Walidacja padla na kodzie (nie tylko na niezaznaczonych scenariuszach [E2E], na ktore porzadki nie maja wplywu). */
+/** Walidacja padla na kodzie (nie tylko na niezaznaczonych scenariuszach [E2E] i losowych testach, na ktore porzadki nie maja wplywu). */
 function padlKod(walidacja) {
   if (!walidacja || walidacja.wynik !== 'FAIL') return false
-  if ([walidacja.typecheck, walidacja.lint, walidacja.build].includes('FAIL') || !/^\s*PASS/i.test(walidacja.testy || '')) return true
+  if ([walidacja.typecheck, walidacja.lint, walidacja.build].includes('FAIL') || trwalePorazki(walidacja).length) return true
+  if (!tylkoTestyLosowe(walidacja) && !/^\s*PASS/i.test(walidacja.testy || '')) return true
   return !(walidacja.e2eNieuruchomione || []).length && !(walidacja.e2eFail || []).length
 }
 
+/** Co dokladnie bylo czerwone, dla operatora: kroki i nazwy testow. Vibersi 27.12: po cofnieciu nikt nie wiedzial, ktory test zawinil. */
+function opisPorazki(walidacja) {
+  const kroki = ['typecheck', 'lint', 'build'].filter((k) => walidacja[k] === 'FAIL')
+  const trwale = trwalePorazki(walidacja)
+  const pewne = trwale.filter((t) => t.powtorka === 'padl')
+  const testy = pewne.length ? pewne : trwale
+  const nazwy = testy.slice(0, LIMIT_NAZW_TESTOW).map((t) => `test „${jednaLinia(t.test)}” w ${jednaLinia(t.plik)}`)
+  const reszta = testy.length > LIMIT_NAZW_TESTOW ? [`i ${testy.length - LIMIT_NAZW_TESTOW} kolejnych`] : []
+  const opis = [...kroki, ...nazwy, ...reszta]
+  return (opis.length ? opis : (walidacja.bledy || []).slice(0, LIMIT_NAZW_TESTOW).map(jednaLinia)).join(', ') || 'bez szczegółów'
+}
+
 /** Czerwona walidacja przy commitach porzadkow: cofniecie wszystkich, a przyczyne rozstrzyga druga walidacja. @returns czy cofniete */
-async function cofnijPorzadki(wynik, numerFazy) {
+async function cofnijPorzadki(wynik, numerFazy, przyczyna) {
   const po = await domknijPorzadki(' --powod "czerwona walidacja koncowa"', 'cofniecie')
   if (!po || po.status !== 'ok') {
     if (po) wynik.niecofniete = po.niecofniete || []
-    await decyzjeNiecofnietych(numerFazy, 'po porzadkach pelne testy byly czerwone', po ? po.powod : 'skrypt bez wyniku', po ? wynik.niecofniete : wynik.commity)
+    await decyzjeNiecofnietych(numerFazy, `po porzadkach pelne testy byly czerwone (${przyczyna})`, po ? po.powod : 'skrypt bez wyniku', po ? wynik.niecofniete : wynik.commity)
     return false
   }
-  wynik.rekord = { ...wynik.rekord, status: 'cofniete-po-walidacji', zrobione: 0, cofniete: wynik.rekord.cofniete + po.cofniete.length, linie: null }
-  wynik.cofniete = [...wynik.cofniete, ...po.cofniete.map((c) => ({ ...c, dowod: 'pełne testy po porządkach były czerwone' }))]
+  wynik.rekord = { ...wynik.rekord, status: 'cofniete-po-walidacji', zrobione: 0, cofniete: wynik.rekord.cofniete + po.cofniete.length, linie: null, powod: przyczyna }
+  wynik.cofniete = [...wynik.cofniete, ...po.cofniete.map((c) => ({ ...c, dowod: `pełne testy po porządkach były czerwone (${przyczyna})` }))]
   wynik.commity = []
   wynik.niecofniete = []
   wynik.niepewne = false
@@ -3054,16 +3127,183 @@ const numerOstatniejFazy = Math.max(1, ...stan.fazy.map((f) => f.numer))
 const wynikPorzadkow = stan.zakonczenie.walidacja === 'pending' ? await porzadki(numerOstatniejFazy) : null
 // ── Koniec porzadkow ─────────────────────────────────────────────────────
 
+// ── Losowe testy z tego zadania (AA Exam, 27.12.2026) ─────────────────────
+// Test dodany w zadaniu padl w pelnym biegu, przeszedl w powtorce, przyczyna byla znana, a zostal na liscie znanych problemow.
+// Po zielonej walidacji agent naprawia taki test, osobna kontrola ocenia commit, a niepotwierdzony cofa skrypt: kod wraca wtedy do stanu
+// z walidacji. Krok rusza tylko, gdy w zadaniu cos padlo losowo, i nigdy nie zatrzymuje runu. Test sprzed zadania zostaje na liscie.
+// Lista jest w pliku stanu az do domkniecia: swiezy run po STOP-ie albo po przerwanym kroku naprawia te same testy i sprawdza zostawione commity.
+const LOSOWE_ZMIANY = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    testy: {
+      type: 'array',
+      description: 'kazdy plik z polecenia dokladnie raz',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          plik: { type: 'string', description: 'sciezka pliku testu z polecenia, bez zmian' },
+          wynik: { type: 'string', enum: ['naprawiony', 'spoza-zadania', 'w-kodzie', 'bez-przyczyny'] },
+          opis: { type: 'string', description: 'jedno zdanie dla operatora; naprawiony: przyczyna; w-kodzie: "plik:linia — co sie sciga, co widzi uzytkownik i jaka jest poprawka"; bez-przyczyny: co sprawdziles; spoza-zadania: pusty' },
+          commit: { type: ['string', 'null'], description: 'pelny hash commita poprawki (null, gdy testu nie zmieniono)' },
+        },
+        required: ['plik', 'wynik', 'opis', 'commit'],
+      },
+    },
+    stanZapisany: POLE_STANU,
+  },
+  required: ['testy', 'stanZapisany'],
+}
+
+const ZRODLO_LOSOWYCH = 'losowy test'
+const losowePolecenie = (reszta) => `node .claude/scripts/porzadki/losowe.mjs ${reszta}`
+const losoweLista = (sciezka, pliki) => losowePolecenie(`lista --zadanie ${sciezka} --pliki '${pliki.join(',')}'`)
+
+function losoweZmianyPrompt(sciezka, pliki, nazwy) {
+  const zadanie = sciezka.split('/').pop()
+  return `Jestes czescia pipeline'u dev-autopilot. Walidacja koncowa jest zielona, ale te pliki testow padly w tym zadaniu w pelnym biegu
+i przeszly w powtorce, czyli padaja losowo:
+${pliki.map((p) => `- ${p}${(nazwy.get(p) || []).length ? ` (${nazwy.get(p).map((n) => `„${n}”`).join(', ')})` : ''}`).join('\n')}
+Naprawiasz te, ktore dolozylo albo zmienilo to zadanie. Po Tobie osobna kontrola ocenia kazdy commit, a commit bez potwierdzenia zostaje cofniety.
+
+1. Uruchom \`${losoweLista(sciezka, pliki)}\`. Plik z listy „SPOZA ZADANIA” dostaje wynik "spoza-zadania": nie otwierasz go i nie zmieniasz.
+   Test z zadania, ktory ma juz commit na liscie „COMMITY POPRAWEK” (przerwana proba), dostaje "naprawiony" z tym commitem.
+2. Ustal przyczyne kazdego pliku z zadania, zanim cos zmienisz. Najczestsze: asercja zaraz po pojawieniu sie czegos innego niz sprawdzany skutek
+   (np. element jest juz na ekranie, a efekt, ktory po nim ustawia atrybut, jeszcze nie ruszyl); stan wspolny miedzy testami (atrapa, zegar, storage,
+   baza, kolejnosc); prawdziwy czas albo data; dane losowe bez ziarna. Przyczyne potwierdzasz wywolana porazka: opozniasz na chwile ten skutek
+   albo zmieniasz kolejnosc testow i widzisz ten sam blad. Te probna zmiane cofasz od razu, nigdy jej nie commitujesz.
+   Nie umiesz wywolac porazki ani wskazac linii, ktora ja tlumaczy: wynik "bez-przyczyny", plik bez zmian.
+   Przyczyna jest w kodzie aplikacji (prawdziwy wyscig, ktory moze trafic uzytkownika): wynik "w-kodzie", kod i test bez zmian.
+3. Napraw przyczyne w tescie albo w pomocniku testow: test czeka na ten skutek, ktory sprawdza, albo zaczyna od wlasnego, czystego stanu.
+   Asercje sprawdzaja po poprawce to samo co przed nia. Nie uzywasz: stalej pauzy (sleep, setTimeout), ponawiania (retry), pomijania testu, podniesionego limitu
+   czasu ani zmiany konfiguracji runnera. Kodu aplikacji nie zmieniasz.
+4. Sprawdz: przy tej samej wywolanej porazce poprawiony test przechodzi; potem sam plik 10 razy z rzedu; potem typecheck i lint zmienionych plikow.
+   Gdy wszystkie pliki sa gotowe, raz caly zestaw, w ktorym te testy sa. Test czerwony przez Twoja zmiane: jedna poprawka, a gdy dalej pada, cofnij
+   zmiany w tym pliku i wpisz "bez-przyczyny".
+5. Zielone: osobny commit na plik testu z tematem \`test(${zadanie}): losowy test — <plik>\`. Temat zaczyna sie dokladnie tak, bo po nim skrypt rozpoznaje
+   commity do cofniecia. Tresc podaje przyczyne. Commit zawiera tylko testy i pomocniki testow: dokumentow zadania (known-issues, zadania) nie zmieniasz,
+   wpis o tescie zamyka osobny krok po kontroli. Stagujesz tylko zmienione pliki.
+${BLOK_STEMPLA}
+Na koniec \`git status --short\`: nie zostaje zadna Twoja niezacommitowana zmiana. Zmian, ktore byly tam przed Toba, nie ruszasz.
+${BLOK_DLUGIE_KOMENDY}
+
+Dzialaj autonomicznie, nie pytaj usera. Zwroc obiekt zgodny ze schematem: kazdy plik z listy u gory dokladnie raz.`
+}
+
+function losoweKontrolaPrompt(sciezka, pliki) {
+  return `Kontrola poprawek losowych testow (zadanie: ${sciezka}). Agent zmienil testy, ktore padaly losowo. Oceniasz kazdy commit osobno: "zostaje" albo
+"cofnij". Cofniety test najwyzej padnie losowo jeszcze raz, a oslabiony przepuszcza bledy, wiec przy watpliwosci, ktorej nie rozstrzygniesz w kodzie,
+werdykt to "cofnij".
+
+Lista commitow: \`${losoweLista(sciezka, pliki)}\` (sekcja „COMMITY POPRAWEK”). Diff: \`git show <sha>\`.
+
+Jeden warunek niespelniony = "cofnij":
+L-1 (zakres): commit zmienia tylko testy i pomocnikow testow. Kod aplikacji, konfiguracja runnera, dokument albo test
+  akceptacyjny z \`.claude/akceptacja.json\` w diffie = cofnij.
+L-2 (bez obejscia): dodana stala pauza, ponawianie, pominiecie testu albo podniesiony limit czasu = cofnij.
+L-3 (sila testu): po zmianie test pada przy tych samych bledach aplikacji co przed nia. Usunieta albo luzniejsza asercja, czekanie, ktore przechodzi tez
+  wtedy, gdy skutku nie ma, albo atrapa zastepujaca sprawdzany kod = cofnij.
+L-4 (przyczyna): opis w commicie tlumaczy, dlaczego test padal losowo, a zmiana te przyczyne usuwa. Test nadal zalezy od kolejnosci, zegara
+  albo skutku, na ktory nie czeka = cofnij.
+L-5 (zaleznosc): commit uzywa pomocnika albo zmiany z innego commita z listy, ktory dostaje "cofnij" = cofnij takze ten.
+
+Kazdy commit z listy ma jeden wpis z pelnym hashem; commit bez wpisu zostaje cofniety. Mozesz uruchomic pojedynczy plik testu. Plikow nie zmieniasz i nie commitujesz.`
+}
+
+function losoweZamkniecePrompt(sciezka, testy) {
+  return `Testy, ktore padaly losowo, sa naprawione i sprawdzone:
+${testy.map((t) => `- ${t.plik}${t.testy.length ? ` (${t.testy.map((n) => `„${n}”`).join(', ')})` : ''}`).join('\n')}
+1. W ${sciezka}/known-issues.md znajdz otwarte wpisy o tym, ze ktorys z tych testow pada losowo. Wpis o innej sprawie w tym samym pliku testu zostaje bez zmian.
+2. Przenies je do sekcji "## Zamkniete" na koncu pliku (gdy jej nie ma, dodaj ja) z dopiskiem "(naprawiony w tym zadaniu)".
+3. \`git add ${sciezka}/known-issues.md\` i ${instrukcjaCommita('docs(known-issues): naprawione losowe testy')}
+Brak pliku albo takich wpisow: nic nie zmieniasz i nie commitujesz, zapisano=true. Innych plikow nie zmieniasz.`
+}
+
+/**
+ * @param {number} numerFazy
+ * @returns {Promise<{ opisy: Map<string, string>, naprawione: Set<string>, decyzje: string[] }>} zdanie o kazdym pliku do sekcji „Niestabilne testy”,
+ * pliki z potwierdzona poprawka i wiersze decyzji zapisane w known-issues
+ */
+async function naprawLosowe(numerFazy) {
+  const opisy = new Map()
+  const naprawione = new Set()
+  const nazwy = new Map(losoweDoStanu().map((t) => [t.plik, t.testy]))
+  const pliki = [...nazwy.keys()]
+  if (!pliki.length) return { opisy, naprawione, decyzje: [] }
+  oznaczLosowe()
+  const zmiany = await agent(zeStanem(losoweZmianyPrompt(sciezka, pliki, nazwy)), { schema: LOSOWE_ZMIANY, agentType: 'klasa-naprawiacz', effort: 'high', label: 'losowe:zmiany' })
+  await potwierdzStan(zmiany)
+  // W monorepo runner podaje sciezke od pakietu, a agent potrafi oddac pelna.
+  const testy = (zmiany ? zmiany.testy : []).flatMap((t) => {
+    const plik = pliki.includes(t.plik) ? t.plik : pliki.find((p) => t.plik.endsWith(`/${p}`))
+    return plik ? [{ ...t, plik }] : []
+  })
+  const kontrolaPrompt = losoweKontrolaPrompt(sciezka, pliki)
+  let kontrola = null
+  if (testy.some((t) => t.wynik === 'naprawiony' || t.commit)) {
+    kontrola = await agent(kontrolaPrompt, { schema: PORZADKI_KONTROLA, agentType: 'klasa-sceptyk', effort: 'medium', label: 'losowe:kontrola' })
+      || await agent(kontrolaPrompt, { schema: PORZADKI_KONTROLA, agentType: 'klasa-sceptyk', effort: 'medium', label: 'losowe:kontrola:retry' })
+  }
+  // Domkniecie biegnie zawsze: commit bez potwierdzenia i niezacommitowana reszta znikaja takze wtedy, gdy agent poprawek padl.
+  const zatwierdzone = zatwierdzoneCommity(kontrola)
+  const polecenie = porzadkiSkryptPrompt(losowePolecenie(`domknij --zadanie ${sciezka}${zatwierdzone.length ? ` --zostaw ${zatwierdzone.join(',')}` : ''}`))
+  const domkniecie = async (krok) => {
+    const w = await agent(polecenie, { schema: PORZADKI_STDOUT, agentType: 'klasa-mechaniczny-pomiar', label: `losowe:${krok}` })
+    const wynik = w && jsonZeStdout(w.stdout)
+    return wynik && Array.isArray(wynik.commity) && Array.isArray(wynik.niecofniete) ? wynik : null
+  }
+  const po = await domkniecie('domkniecie') || await domkniecie('domkniecie:retry')
+  if (po && po.kopie && po.kopie.length) log(`Losowe testy: niezacommitowane zmiany agenta odlozone do ${po.kopie.join(', ')}`)
+
+  const ten = (a, b) => a.slice(0, 7) === b.slice(0, 7)
+  const pozycje = testy.filter((t) => t.wynik === 'w-kodzie').map((t) => t.opis)
+  for (const plik of pliki) {
+    const t = testy.find((x) => x.plik === plik)
+    if (!t) opisy.set(plik, 'naprawa się nie odbyła (agent nie oddał wyniku)')
+    else if (t.wynik === 'spoza-zadania') opisy.set(plik, 'test sprzed tego zadania, bez zmian')
+    else if (t.wynik === 'w-kodzie') opisy.set(plik, 'przyczyna jest w kodzie aplikacji, decyzja czeka w „Decyzje operatora”')
+    else if (t.wynik === 'bez-przyczyny') opisy.set(plik, `przyczyny nie ustalono: ${jednaLinia(t.opis)}`)
+    else if (po && t.commit && po.commity.some((c) => ten(c.sha, t.commit))) {
+      naprawione.add(plik)
+      opisy.set(plik, `naprawiony w tym zadaniu: ${jednaLinia(t.opis)}`)
+    } else if (!t.commit) opisy.set(plik, 'poprawka bez commita, więc test jest bez zmian')
+    else {
+      const ocena = kontrola ? kontrola.commity.find((c) => ten(c.sha, t.commit)) : null
+      const cofnieta = po && (po.cofniete || []).some((c) => ten(c.sha, t.commit))
+      opisy.set(plik, `poprawka bez potwierdzenia, więc ${cofnieta ? 'cofnięta' : 'do Twojej decyzji'}${ocena ? `: ${jednaLinia(ocena.dowod)}` : ''}`)
+    }
+  }
+  if (!po) pozycje.push(`commity „test(${stan.nazwaZadania}): losowy test” (git log) zmieniaja testy, a nie wiadomo, czy te bez potwierdzenia kontroli zostaly cofniete — zostawic czy cofnac (git revert)?`)
+  else {
+    pozycje.push(...po.niecofniete.map((c) => `commit ${c.sha.slice(0, 9)} („${c.temat}”) zmienia test, kontrola go nie potwierdzila, a automatyczne cofniecie sie nie udalo — cofnac recznie (git revert) czy zostawic?`),
+      ...(po.obce || []).map((c) => `commit ${c.sha.slice(0, 9)} („${c.temat}”) powstal w czasie naprawy losowych testow bez wymaganego tematu, wiec kontrola go nie ocenila — cofnac (git revert) czy zostawic?`))
+  }
+  log(`Losowe testy: ${[...opisy].map(([plik, opis]) => `${plik} — ${opis}`).join('; ')}`)
+  if (naprawione.size) {
+    const zamkniete = await agent(losoweZamkniecePrompt(sciezka, [...naprawione].map((p) => ({ plik: p, testy: nazwy.get(p) }))), { schema: P3_KNOWN_ISSUES, agentType: 'klasa-mechaniczny', label: 'losowe:known-issues' })
+    if (!zamkniete || !zamkniete.zapisano) log(`Losowe testy: wpisy naprawionych testow (${[...naprawione].join(', ')}) moga dalej byc otwarte w ${sciezka}/known-issues.md`)
+  }
+  const zapisane = await zapiszDecyzje(numerFazy, ZRODLO_LOSOWYCH, pozycje)
+  return { opisy, naprawione, decyzje: zapisane ? pozycje.map((p) => wierszDecyzji(numerFazy, ZRODLO_LOSOWYCH, p).replace(/^- /, '')) : [] }
+}
+
+let poprawkiLosowych = { opisy: new Map(), naprawione: new Set(), decyzje: [] }
+// ── Koniec losowych testow ───────────────────────────────────────────────
+
 if (stan.zakonczenie.walidacja === 'pending') {
   const poPorzadkach = Boolean(wynikPorzadkow && (wynikPorzadkow.commity.length || wynikPorzadkow.niepewne))
   let walidacja = await agent(zeStanem(poPorzadkach ? walidacjaPoPorzadkachPrompt(sciezka) : finalValidationPrompt(sciezka)), { schema: VALIDATION_RESULT, agentType: 'klasa-orkiestracyjny', effort: 'medium', label: 'walidacja-koncowa' })
   odnotujFlaki(flakiRunu, walidacja, 'walidacja koncowa')
+  odnotujLosowe(losoweRunu, flakiRunu, walidacja)
   await potwierdzStan(walidacja)
   if (poPorzadkach && padlKod(walidacja)) {
-    const cofniete = await cofnijPorzadki(wynikPorzadkow, numerOstatniejFazy)
-    log(`Walidacja koncowa czerwona po porzadkach (${(walidacja.bledy || []).join(' | ') || 'bez szczegolow'}): porzadki ${cofniete ? 'cofniete' : 'nie daly sie cofnac'}, walidacja biegnie drugi raz`)
+    const przyczyna = opisPorazki(walidacja)
+    const cofniete = await cofnijPorzadki(wynikPorzadkow, numerOstatniejFazy, przyczyna)
+    log(`Walidacja koncowa czerwona po porzadkach (${przyczyna}): porzadki ${cofniete ? 'cofniete' : 'nie daly sie cofnac'}, walidacja biegnie drugi raz`)
     walidacja = await agent(walidacjaPonownaPrompt(sciezka, cofniete), { schema: VALIDATION_RESULT, agentType: 'klasa-orkiestracyjny', effort: 'medium', label: 'walidacja-koncowa:retry' })
     odnotujFlaki(flakiRunu, walidacja, 'walidacja koncowa po cofnieciu porzadkow')
+    odnotujLosowe(losoweRunu, flakiRunu, walidacja)
     if (cofniete && padlKod(walidacja)) log('Druga walidacja tez czerwona, wiec przyczyna nie sa porzadki')
   }
   if (wynikPorzadkow && wynikPorzadkow.niepewne) {
@@ -3108,6 +3348,10 @@ if (stan.zakonczenie.walidacja === 'pending') {
       walidacja, historia, raporty, porzadki: wynikPorzadkow && wynikPorzadkow.rekord,
     })
   }
+  poprawkiLosowych = await naprawLosowe(numerOstatniejFazy)
+  // Walidacja czytala known-issues przed tym krokiem, a raport runu bierze decyzje z jej wyniku.
+  if (poprawkiLosowych.decyzje.length) walidacja.decyzjeOtwarte = [...(walidacja.decyzjeOtwarte || []), ...poprawkiLosowych.decyzje]
+  losoweRozliczone = true
   stan.zakonczenie.walidacja = 'done'
   stan.walidacjaWynik = walidacja
   stan.walidacjaTesty = walidacja.testy || null
@@ -3383,7 +3627,8 @@ async function ogrodnik(nazwaZadania) {
 // ── Testy niestabilne (punkt 8) ──────────────────────────────────────────
 // Flake infrastruktury (plik pada w pelnym suicie, przechodzi w izolacji) agenci odnotowuja w wyniku jako
 // „flake-infra: <plik> (PASS w izolacji)” (BLOK_DLUGIE_KOMENDY) i nie licza go jako FAIL. Orkiestrator zbiera te pliki
-// z wynikow execute, review, fixa i walidacji; wynik runu niesie liste (telemetria run.niestabilne_testy, takze przy STOP-ie).
+// z wynikow execute, review, fixa i walidacji. Walidacja koncowa dopisuje tez testy losowe: zwykla porazka, ktora w powtorce
+// znika (krok 2a jej polecenia, pole testyPadniete). Wynik runu niesie liste (telemetria run.niestabilne_testy, takze przy STOP-ie).
 // Na zamknieciu skrypt liczy rozne runy projektu z flake'iem na kazdym pliku: plik z dwoma i wiecej idzie do naprawy
 // (sekcja podsumowania i nastepne kroki). Tylko funkcje: deklaracje sa wyniesione, a orkiestracja woła je przed tym blokiem.
 
@@ -3400,6 +3645,52 @@ function odnotujFlaki(zbior, wynik, zrodlo) {
   for (const plik of plikiFlakeInfra(wynik)) {
     if (!zbior.has(plik)) log(`Flake infra: ${plik} (${zrodlo}) — PASS w izolacji, odnotowany do listy testow niestabilnych`)
     zbior.add(plik)
+  }
+}
+
+/** Sciezka idzie do polecenia skryptu w apostrofach, lista po przecinku. */
+function sciezkaTestu(plik) {
+  return /^[\w./@+()[\] -]+\.[A-Za-z0-9]+$/.test(plik)
+}
+
+function jednaLinia(tekst) {
+  return String(tekst).replace(/\s+/g, ' ').trim()
+}
+
+/** Testy, ktorych nie wolno uznac za losowe: padly takze w powtorce albo nikt powtorki nie zrobil. */
+function trwalePorazki(walidacja) {
+  return (walidacja.testyPadniete || []).filter((t) => t.powtorka === 'padl' || t.powtorka === 'nie-sprawdzono')
+}
+
+/** Jedyna porazka to testy losowe: nic innego nie padlo, a w bledach nie ma nic poza scenariuszami [E2E] (te maja wlasna bramke). */
+function tylkoTestyLosowe(walidacja) {
+  const padniete = walidacja.testyPadniete || []
+  return padniete.some((t) => t.powtorka === 'przeszedl') && !trwalePorazki(walidacja).length
+    && ![walidacja.typecheck, walidacja.lint, walidacja.build].includes('FAIL') && (walidacja.bledy || []).every((b) => b.includes('[E2E]'))
+}
+
+/**
+ * Test, ktory padl w pelnym biegu i przeszedl w powtorce, idzie na te sama liste co flake infrastruktury. Vibersi 27.12: taki test cofnal cztery
+ * dobre commity porzadkow i nie trafil do podsumowania. Wynik niezgodny z lista testow poprawia JS (filar 3), a nie zaufanie do agenta.
+ */
+function odnotujLosowe(losowe, zbior, walidacja) {
+  if (!walidacja) return
+  for (const t of (walidacja.testyPadniete || []).filter((x) => x.powtorka === 'przeszedl')) {
+    const plik = t.plik.trim()
+    log(`Test losowy: „${jednaLinia(t.test)}” (${plik}) — padl w pelnym biegu, przeszedl w powtorce, nie jest porazka walidacji`)
+    if (!sciezkaTestu(plik)) continue
+    zbior.add(plik)
+    losowe.set(plik, [...new Set([...(losowe.get(plik) || []), jednaLinia(t.test)])])
+  }
+  const trwale = trwalePorazki(walidacja)
+  const e2e = [...(walidacja.e2eNieuruchomione || []), ...(walidacja.e2eFail || [])]
+  if (walidacja.wynik !== 'FAIL' && (trwale.length || (/^\s*FAIL/i.test(walidacja.testy || '') && !tylkoTestyLosowe(walidacja)))) {
+    log(`NIESPOJNOSC walidacji: czerwone testy przy wynik=${walidacja.wynik} — wymuszam FAIL`)
+    walidacja.wynik = 'FAIL'
+    walidacja.bledy = [...(walidacja.bledy || []), ...(trwale.length ? trwale.map((t) => `test „${jednaLinia(t.test)}” (${t.plik}): powtorka ${t.powtorka}`) : [`testy: ${walidacja.testy}`])]
+  } else if (walidacja.wynik === 'FAIL' && !e2e.length && ['PASS', 'n/a'].includes(walidacja.build) && tylkoTestyLosowe(walidacja)) {
+    log('NIESPOJNOSC walidacji: wynik=FAIL, a padly tylko testy losowe — wymuszam PASS')
+    walidacja.wynik = 'PASS'
   }
 }
 
@@ -3437,30 +3728,36 @@ function runyOpis(n) {
 }
 
 /** @returns {string} sekcja markdown do podsumowania zadania (doslownie); '' gdy run nie mial flake'ow. */
-function sekcjaNiestabilnych(biezace, pliki, blad) {
-  if (!biezace.length) return ''
+function sekcjaNiestabilnych(biezace, pliki, blad, losowe = new Map(), opisy = new Map()) {
+  const wczesniejsze = [...opisy.keys()].filter((p) => !biezace.includes(p))
+  if (!biezace.length && !wczesniejsze.length) return ''
   const linie = ['## Niestabilne testy', '']
-  if (!pliki) {
-    linie.push(`Pliki z flake'iem infrastruktury w tym runie (padły w pełnym zestawie, przeszły w izolacji): ${biezace.map((p) => `\`${p}\``).join(', ')}.`,
+  const nazwy = (plik) => (losowe.has(plik) ? ` (${losowe.get(plik).map((n) => `„${n}”`).join(', ')})` : '')
+  const stanPliku = (plik) => (opisy.has(plik) ? `; ${opisy.get(plik)}` : '')
+  if (!biezace.length) linie.push('W tym przebiegu żaden test nie padł losowo.')
+  else if (!pliki) {
+    linie.push(`Pliki testów, które w tym runie padły w pełnym zestawie, a w powtórce przeszły: ${biezace.map((p) => `\`${p}\`${nazwy(p)}${stanPliku(p)}`).join(', ')}.`,
       `Liczby runów nie powstały: ${blad}. Ręcznie: \`node .claude/scripts/telemetria/niestabilne.mjs\`.`)
   } else {
-    linie.push('Pliki z flake\'iem infrastruktury w tym runie (padły w pełnym zestawie, przeszły w izolacji) i liczba runów projektu z takim zdarzeniem:',
-      ...pliki.map((p) => `- \`${p.plik}\`: ${runyOpis(p.runy)}${p.doNaprawy ? ' — do naprawy' : ''}`))
+    linie.push('Pliki testów, które w tym runie padły w pełnym zestawie, a w powtórce przeszły, i liczba runów projektu z takim zdarzeniem:',
+      ...pliki.map((p) => `- \`${p.plik}\`${nazwy(p.plik)}: ${runyOpis(p.runy)}${p.doNaprawy ? ' — do naprawy' : ''}${stanPliku(p.plik)}`))
   }
-  linie.push('', 'Do naprawy idzie plik z flake\'iem w co najmniej dwóch różnych runach. Naprawa: znajdź przyczynę (czekanie na upływ czasu, stan wspólny między testami, za ciężki plik) i ją usuń albo usuń test z zapisanym powodem. Bez sleepów, ponawiania do skutku i cichego pomijania testu; zmianę konfiguracji runnera zatwierdza operator.')
+  if (wczesniejsze.length) linie.push('', 'Z wcześniejszego, zatrzymanego przebiegu tego zadania:', ...wczesniejsze.map((p) => `- \`${p}\`: ${opisy.get(p)}`))
+  linie.push('', 'Test dodany albo zmieniony w tym zadaniu autopilot naprawia od razu, gdy ustali przyczynę. Poza tym do naprawy idzie plik z takim zdarzeniem w co najmniej dwóch różnych runach. Naprawa: znajdź przyczynę (czekanie na upływ czasu, stan wspólny między testami, za ciężki plik) i ją usuń albo usuń test z zapisanym powodem. Bez sleepów, ponawiania do skutku i cichego pomijania testu; zmianę konfiguracji runnera zatwierdza operator.')
   return `${linie.join('\n')}\n`
 }
 
 /** Krok zamkniecia: agent pomiaru tylko, gdy run mial flake'i. @returns {Promise<{ sekcja: string, doNaprawy: Array<{ plik: string, runy: number }> }>} */
-async function testyNiestabilne(biezace) {
-  if (!biezace.length) return { sekcja: '', doNaprawy: [] }
+async function testyNiestabilne(biezace, losowe, poprawki = { opisy: new Map(), naprawione: new Set() }) {
+  if (!biezace.length) return { sekcja: sekcjaNiestabilnych([], null, '', losowe, poprawki.opisy), doNaprawy: [] }
   const wynik = await agent(niestabilnePrompt(biezace), { schema: OGROD_POMIAR, agentType: 'klasa-mechaniczny-pomiar', label: 'niestabilne:pomiar' })
-  const { pliki, blad } = niestabilneZWyniku(wynik)
+  const { pliki: zmierzone, blad } = niestabilneZWyniku(wynik)
+  const pliki = zmierzone && zmierzone.map((p) => ({ ...p, doNaprawy: p.doNaprawy && !poprawki.naprawione.has(p.plik) }))
   const doNaprawy = (pliki || []).filter((p) => p.doNaprawy).map((p) => ({ plik: p.plik, runy: p.runy }))
   log(pliki
     ? `Testy niestabilne: ${pliki.map((p) => `${p.plik}=${p.runy}`).join(', ')}${doNaprawy.length ? `; do naprawy: ${doNaprawy.length}` : ''}`
     : `UWAGA: testy niestabilne — liczby runow nie powstaly (${blad}); pliki z tego runu ida do podsumowania bez liczb`)
-  return { sekcja: sekcjaNiestabilnych(biezace, pliki, blad), doNaprawy }
+  return { sekcja: sekcjaNiestabilnych(biezace, pliki, blad, losowe, poprawki.opisy), doNaprawy }
 }
 // ── Koniec testow niestabilnych ──────────────────────────────────────────
 
@@ -3491,7 +3788,7 @@ function sekcjaTestowPrzedPoprawka(raporty) {
 // Paczka 4 (26.12.2026): bramka bez narzedzia konczy sie po cichu, wiec dashboard i Exam Platform przeszly wiele zadan bez kontroli
 // martwego kodu i nikt o tym nie wiedzial. Kontrole z fazy tego runu; `brak` dotyczy narzedzia calego projektu, `blad` jednej fazy.
 const NAZWY_KONTROLI = {
-  typecheck: 'typy', eslint: 'reguły kodu (ESLint)', polskieZnaki: 'polskie znaki w tekstach', testyTypow: 'testy typów', knip: 'martwy kod', kopie: 'kopie funkcji',
+  typecheck: 'typy', eslint: 'reguły kodu (ESLint)', formatowanie: 'formatowanie', polskieZnaki: 'polskie znaki w tekstach', testyTypow: 'testy typów', knip: 'martwy kod', kopie: 'kopie funkcji',
   sizeLimit: 'rozmiar strony', stack: 'reguły stacku', migracje: 'niezmienność migracji', migracjeSuma: 'sumy migracji',
   testyUsuniete: 'usunięte testy', akceptacja: 'testy akceptacyjne', stryker: 'siła testów (Stryker)',
 }
@@ -3530,7 +3827,7 @@ function sekcjaKontroli(kontrole) {
 let complete = null
 let ogrod = null
 // Punkt 8: przed archiwizacja, bo sekcja idzie do podsumowania razem z ogrodem; agent tylko przy flake'ach w tym runie.
-const niestabilne = await testyNiestabilne([...flakiRunu])
+const niestabilne = await testyNiestabilne([...flakiRunu], losoweRunu, poprawkiLosowych)
 const kontrole = kontroleNiedzialajace(raporty)
 if (kontrole.length) log(`UWAGA: kontrole, ktore nie dzialaly: ${kontrole.map((k) => `${k.nazwa} — ${k.opis}`).join('; ')}`)
 if (stan.zakonczenie.complete === 'pending') {
@@ -3590,7 +3887,7 @@ return {
   // Punkt 53: zadanie w toku z nieaktualnym przegladem spojnosci planu albo przeglad z zastrzezeniem (faza zamknieta bez
   // czytania za zgoda operatora) — run poszedl, operator widzi uwage w wyniku.
   uwagaSpojnosci: bramkaSpojnosci.uwaga,
-  nastepneKroki: nastepneKroki({ smoke: (complete && complete.smokeOperatora) || '', raporty, niestabilne: niestabilne.doNaprawy, kontrole, propozycjeBramek: (compound && compound.propozycjeBramek) || [], czesci: !!(complete && complete.czesciPr), zadanie: stan.nazwaZadania, decyzjeZPliku: stan.walidacjaWynik ? (stan.walidacjaWynik.decyzjeOtwarte || []) : null, otwarte: (complete && complete.otwarte) || null, smokeStatus: complete ? complete.smokeStatus : (stan.zakonczenie.complete === 'done' ? null : 'complete-null'), niezapisane: decyzjeNiezapisane, nieOdegraneZeStanu: e2eNieOdegrane }),
+  nastepneKroki: nastepneKroki({ smoke: (complete && complete.smokeOperatora) || '', raporty, niestabilne: niestabilne.doNaprawy, kontrole, propozycjeBramek: (compound && compound.propozycjeBramek) || [], czesc: complete && complete.czesciPr ? complete.pierwszaCzesc || 1 : null, zadanie: stan.nazwaZadania, decyzjeZPliku: stan.walidacjaWynik ? (stan.walidacjaWynik.decyzjeOtwarte || []) : null, otwarte: (complete && complete.otwarte) || null, smokeStatus: complete ? complete.smokeStatus : (stan.zakonczenie.complete === 'done' ? null : 'complete-null'), niezapisane: decyzjeNiezapisane, nieOdegraneZeStanu: e2eNieOdegrane }),
   decyzjeNiezapisane,
   smokeOperatora: (complete && complete.smokeOperatora) || '',
   smokeStatus: complete ? (complete.smokeStatus || 'brak-pola') : (stan.zakonczenie.complete === 'done' ? 'done-w-poprzednim-runie' : 'complete-null'),

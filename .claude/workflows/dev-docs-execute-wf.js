@@ -114,7 +114,7 @@ const BUILD_RESULT = {
 }
 
 // Bramki domkniecia (PLAN-POPRAWY P6): kolejnosc i nazwy jak w kolejce .claude/scripts/bramki/bramki.mjs.
-const NAZWY_BRAMEK = ['typecheck', 'eslint', 'polskieZnaki', 'testyTypow', 'knip', 'kopie', 'sizeLimit', 'stack', 'migracje', 'migracjeSuma', 'testyUsuniete', 'akceptacja', 'stryker']
+const NAZWY_BRAMEK = ['typecheck', 'eslint', 'formatowanie', 'polskieZnaki', 'testyTypow', 'knip', 'kopie', 'sizeLimit', 'stack', 'migracje', 'migracjeSuma', 'testyUsuniete', 'akceptacja', 'stryker']
 const STATUS_BRAMKI = { type: 'string', enum: ['ok', 'porazka', 'brak', 'blad', 'pominieta'] }
 const WYNIK_BRAMKI = {
   type: 'object',
@@ -872,14 +872,17 @@ ${wczesniej.length ? `Jednostki zapisane commitem w poprzednim, przerwanym podej
    Kazde sprawdzenie z odpowiedzia "nie" naprawiasz przed commitem.
    UWAGA: jesli ktorykolwiek builder raportowal dodanie zaleznosci — pierwszy bieg testow jest ZIMNY (procedura tla z bloku).
 1a. BRAMKI MECHANICZNE (po punkcie 1, przed commitem — skrypt czyta drzewo robocze):
-   \`node .claude/scripts/bramki/bramki.mjs --baza ${baza} --faza ${Number(faza) || 0} > ${plikBramek}; echo "kod: $?"\`, potem Read ${plikBramek}
-   (Windows: Read dostaje sciezke z \`cygpath -m ${plikBramek}\`).
+   \`node .claude/scripts/bramki/bramki.mjs --baza ${baza} --faza ${Number(faza) || 0} > ${plikBramek}\`, potem Read ${plikBramek}
+   (Windows: Read dostaje sciezke z \`cygpath -m ${plikBramek}\`). Bramki moga trwac ponad 10 minut (sam Stryker do 15), wiec ida w tle
+   wedlug reguly tla z bloku DLUGIE KOMENDY; plik czytasz dopiero po linii KONIEC KOD=<kod>.
    Kod 0 = bez porazek, 1 = sa porazki. Wynik (JSON w pliku): {bramka: {status, sekundy, trafienia: [{plik, linia, regula,
    opis}], powod?, ostrzezenia?, zastane?}}. Status: ok | porazka | brak | blad | pominieta.
    - porazka: napraw KAZDE trafienie w kodzie — regula i plik:linia mowia, co poprawic. Lista bramek jest kompletna:
      Nie uruchamiaj ESLint, tsc ani knipa osobno i nie szukaj innych uwag lintera. Nie wylaczasz reguly (eslint-disable,
      zmiana konfiguracji narzedzia) — poprawiasz kod. Trafienie bramki migracje albo migracjeSuma: przywroc plik
      (\`git checkout ${baza} -- <plik>\`), a zmiane schematu zapisz NOWA migracja.
+   - Trafienia bramki formatowanie poprawiasz jednym poleceniem z pola opis (uruchamia formater projektu na wymienionych plikach). Dokumentow
+     zadania ta bramka nie sprawdza i nie formatujesz ich sam: robi to archiwizacja.
    - Bramka akceptacja pilnuje testow akceptacyjnych i planu zatwierdzonych przez operatora (\`.claude/akceptacja.json\`).
      Regula akceptacja/zmieniony albo akceptacja/usuniety: przywroc plik (\`git checkout ${baza} -- <plik>\`) i napraw implementacje.
      Regula akceptacja/test: test akceptacyjny nie przechodzi, wiec poprawiasz kod fazy; pliku testu nie zmieniasz.
